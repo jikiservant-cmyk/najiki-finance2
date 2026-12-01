@@ -32,8 +32,25 @@ interface TenantFunding {
   canPayOutIndependently: boolean
 }
 
+interface ForexRate {
+  from: string
+  to: string
+  rate: number
+  asOf: string
+  source: string
+}
+
 interface FinanceData {
   currency: string
+  /** Additive, display-only. Absent or empty when no rate is declared. */
+  forex?: {
+    baseCurrency: string
+    displayCurrencies: string[]
+    rates: ForexRate[]
+    warnings: string[]
+    displayOnly: true
+  }
+  displayTotals?: Record<string, { currency: string; rate: number; asOf: string } | null>
   windowDays: number
   generatedAt: string
   platform: {
@@ -296,6 +313,9 @@ export default function FinancePage() {
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
   const [windowDays, setWindowDays] = useState(30)
+  // Display currency. '' means the stored currency — the default, and the only
+  // option until an operator declares a dated rate in FOREX_RATES.
+  const [displayCurrency, setDisplayCurrency] = useState<string>('')
 
   // Withdrawal form
   const [amount, setAmount] = useState('')
@@ -329,6 +349,61 @@ export default function FinancePage() {
 
   const currency = data?.currency ?? 'UGX'
   const series = useMemo(() => (Array.isArray(data?.series) ? data!.series : []), [data])
+
+  // ── Display-currency layer ────────────────────────────────────────────────
+  // Everything below converts a number for RENDERING. The values in `data`
+  // remain in the stored currency, and no payout, debit or ledger write reads
+  // from here. If no rate is declared, `activeRate` is null and every helper
+  // returns the original number untouched.
+  const forexOptions = useMemo(() => {
+    if (!data?.forex || data.forex.displayOnly !== true) return []
+    return (data.forex.displayCurrencies ?? []).filter((c) => c !== currency)
+  }, [data, currency])
+
+  const activeRate = useMemo<ForexRate | null>(() => {
+    if (!displayCurrency || displayCurrency === currency) return null
+    const declared = data?.forex?.rates ?? []
+    return (
+      declared.find(
+        (r) =>
+          r.from.toUpperCase() === currency.toUpperCase() &&
+          r.to.toUpperCase() === displayCurrency.toUpperCase()
+      ) ?? null
+    )
+  }, [data, displayCurrency, currency])
+
+  /** Convert for display. Returns the input unchanged when no rate applies. */
+  const show = useCallback(
+    (value: number | null | undefined): number | null | undefined => {
+      if (value === null || value === undefined) return value
+      if (!activeRate) return value
+      return value * activeRate.rate
+    },
+    [activeRate]
+  )
+
+  /**
+   * The series the charts draw. Same shape, values converted for display only.
+   * When no rate is active this is the original array by reference — no copy,
+   * no rounding, nothing to drift from the server's numbers.
+   */
+  const displaySeries = useMemo<SeriesPoint[]>(() => {
+    if (!activeRate) return series
+    return series.map((point) => ({
+      ...point,
+      inflow: point.inflow * activeRate.rate,
+      outflow: point.outflow * activeRate.rate,
+      net: point.net * activeRate.rate,
+      cumulativeNet: point.cumulativeNet * activeRate.rate,
+    }))
+  }, [series, activeRate])
+
+  const shownCurrency = activeRate ? displayCurrency : currency
+  /** Formats for display. Never used to compute anything that is written. */
+  const fmtShow = useCallback(
+    (value: number | null | undefined) => fmt(show(value) as number, shownCurrency),
+    [show, shownCurrency]
+  )
 
   const balance = data?.platform?.balance ?? null
   const difference = data?.platform?.difference ?? null
@@ -399,6 +474,25 @@ export default function FinancePage() {
                   {d}d
                 </button>
               ))}
+              {forexOptions.length > 0 && (
+                <span className="flex items-center gap-1 ml-2 pl-3 border-l border-foreground/10">
+                  <span className="text-foreground/30 text-[10px] uppercase tracking-widest">view in</span>
+                  {[currency, ...forexOptions].map((code) => (
+                    <button
+                      key={code}
+                      type="button"
+                      onClick={() => setDisplayCurrency(code === currency ? '' : code)}
+                      className={`px-2 py-1 border text-[11px] ${
+                        (displayCurrency || currency) === code
+                          ? 'border-emerald-500/40 text-emerald-400 bg-emerald-500/10'
+                          : 'border-foreground/10 text-foreground/40 hover:text-foreground/70'
+                      }`}
+                    >
+                      {code}
+                    </button>
+                  ))}
+                </span>
+              )}
               <button
                 onClick={load}
                 className="text-foreground/50 hover:text-accent underline underline-offset-4"
@@ -409,6 +503,20 @@ export default function FinancePage() {
             </div>
           </div>
         </div>
+
+        {activeRate && (
+          <div className="px-6 md:px-16 lg:px-24 py-2">
+            <div className="border border-amber-500/25 bg-amber-500/5 px-4 py-2 text-[11px] font-mono text-amber-400/80 flex flex-wrap gap-x-3">
+              <span>
+                Viewing in {shownCurrency} at 1 {currency} = {activeRate.rate} {shownCurrency}
+              </span>
+              <span className="text-amber-400/50">rate as of {activeRate.asOf}</span>
+              <span className="text-amber-400/50">
+                estimate only — balances, payouts and the ledger stay in {currency}
+              </span>
+            </div>
+          </div>
+        )}
 
         {error && (
           <div className="px-6 md:px-16 lg:px-24 py-2">
@@ -441,7 +549,7 @@ export default function FinancePage() {
                   providerEmpty ? 'text-red-400' : balance === null ? 'text-foreground/40' : 'text-foreground'
                 }`}
               >
-                {loading ? '…' : balance === null ? '—' : fmt(balance, data?.platform?.currency ?? currency)}
+                {loading ? '…' : balance === null ? '—' : fmtShow(balance)}
               </div>
               <div className="mt-2 text-[11px] font-mono text-foreground/40 space-y-1">
                 <div>
@@ -462,7 +570,7 @@ export default function FinancePage() {
                 Gateway ledger
               </span>
               <div className="mt-3 text-3xl md:text-4xl font-mono tracking-tight text-foreground/80">
-                {loading ? '…' : fmt(data?.platform?.ledgerBalance, currency)}
+                {loading ? '…' : fmtShow(data?.platform?.ledgerBalance)}
               </div>
               <p className="mt-2 text-[11px] font-mono text-foreground/40 leading-relaxed">
                 What the gateway records as owed across tenant wallets. Legitimately differs from the
@@ -485,7 +593,7 @@ export default function FinancePage() {
               >
                 {loading || difference === null
                   ? '—'
-                  : `${difference >= 0 ? '+' : ''}${fmt(difference, currency)}`}
+                  : `${difference >= 0 ? '+' : ''}${fmtShow(difference)}`}
               </div>
               <p className="mt-2 text-[11px] font-mono text-foreground/40 leading-relaxed">
                 {difference === null
@@ -522,7 +630,7 @@ export default function FinancePage() {
                   No movement in this window.
                 </p>
               ) : (
-                <CandleChart series={series} />
+                <CandleChart series={displaySeries} />
               )}
             </div>
 
@@ -540,7 +648,7 @@ export default function FinancePage() {
                   No movement in this window.
                 </p>
               ) : (
-                <AreaChart series={series} />
+                <AreaChart series={displaySeries} />
               )}
             </div>
           </div>
@@ -550,9 +658,9 @@ export default function FinancePage() {
         <div className="px-6 md:px-16 lg:px-24 py-4">
           <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
             {[
-              { label: `collected · ${windowDays}d`, value: fmt(data?.totals?.collectedInWindow, currency), tone: 'text-emerald-400/80' },
-              { label: `paid out · ${windowDays}d`, value: fmt(data?.totals?.paidOutInWindow, currency), tone: 'text-red-400/80' },
-              { label: 'in flight', value: fmt(data?.totals?.inFlightAmount, currency), tone: 'text-sky-400/80' },
+              { label: `collected · ${windowDays}d`, value: fmtShow(data?.totals?.collectedInWindow), tone: 'text-emerald-400/80' },
+              { label: `paid out · ${windowDays}d`, value: fmtShow(data?.totals?.paidOutInWindow), tone: 'text-red-400/80' },
+              { label: `in flight${activeRate ? ` · ${shownCurrency}` : ''}`, value: fmtShow(data?.totals?.inFlightAmount), tone: 'text-sky-400/80' },
               { label: 'failed payouts', value: String(data?.totals?.failedPayoutCount ?? 0), tone: 'text-amber-400/80' },
             ].map((card) => (
               <div key={card.label} className="border border-foreground/10 bg-card/60 p-4">

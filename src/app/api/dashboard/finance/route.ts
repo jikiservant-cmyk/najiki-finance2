@@ -34,6 +34,12 @@ import { fundingStatusFromMetadata, isTerminalPayoutStatus } from '@/lib/payout-
 import { reconcileProcessingPayouts } from '@/lib/payouts'
 import { safeJsonObject } from '@/lib/json'
 import { cleanApiKeyValue, cleanCredentialValue } from '@/lib/tenant-credentials'
+import {
+  buildRateLookup,
+  convertAmount,
+  lookupRate,
+  resolveDisplayRates,
+} from '@/lib/forex-display'
 
 export const maxDuration = 30
 export const dynamic = 'force-dynamic'
@@ -319,8 +325,46 @@ export async function GET(request: Request) {
     const pendingPayouts = payoutRows.filter((row) => !isTerminalPayoutStatus(row.status))
     const ambiguousCount = payoutRows.filter((row) => row.status === 'processing').length
 
+    // ── Display-currency annotation ─────────────────────────────────────────
+    // Strictly additive: every stored amount above is untouched and the payout
+    // path never sees this. `forex` is present only when an operator has
+    // declared a dated rate; otherwise the page renders exactly as before.
+    //
+    // The conversion is reported alongside the rate and its `asOf` date so the
+    // UI can label the dollar figure as an estimate instead of implying it is a
+    // balance. Nothing here can change what a tenant is owed.
+    const resolvedRates = resolveDisplayRates(
+      process.env.FOREX_RATES,
+      process.env.FOREX_RATES_AS_OF
+    )
+    const rateLookup = buildRateLookup(resolvedRates.rates)
+    const displayTargets = resolvedRates.availableTargets.filter(
+      (code) => code !== reportingCurrency
+    )
+
+    const forex = {
+      /** The currency every stored figure on this response is denominated in. */
+      baseCurrency: reportingCurrency,
+      /** Extra currencies an operator may display. Empty when none declared. */
+      displayCurrencies: displayTargets,
+      rates: resolvedRates.rates,
+      warnings: resolvedRates.warnings,
+      /** Establishes, in one field, that this block cannot alter a balance. */
+      displayOnly: true as const,
+    }
+
+    // Pre-converted totals for the headline cards. `null` when no rate is
+    // declared for that pair — an absent number, never a zero.
+    const displayTotals: Record<string, { currency: string; rate: number; asOf: string } | null> = {}
+    for (const target of displayTargets) {
+      const rate = lookupRate(rateLookup, reportingCurrency, target)
+      displayTotals[target] = rate ? { currency: target, rate: rate.rate, asOf: rate.asOf } : null
+    }
+
     return NextResponse.json({
       currency: reportingCurrency,
+      forex,
+      displayTotals,
       windowDays: days,
       generatedAt: now.toISOString(),
       platform: {
