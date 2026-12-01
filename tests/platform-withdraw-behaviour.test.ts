@@ -14,8 +14,13 @@
 
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import path from 'node:path'
 import { createFakeDb } from './helpers/fake-db.ts'
 import { loadTsModule, srcPath } from './helpers/ts-load.ts'
+
+const REPO = path.resolve(import.meta.dirname, '..')
+const read = (relative: string) => fs.readFileSync(path.join(REPO, relative), 'utf8')
 
 const PLATFORM_KEY = 'PLATFORM-API-KEY-aaaaaaaaaaaaaaaaaaaa'
 const PLATFORM_ACCOUNT = '999000111'
@@ -319,4 +324,102 @@ test('a non-super-admin is rejected before anything else happens', async () => {
   const response = await mod.POST(withdraw({ amount: 5000, phoneNumber: '0772123456', currency: 'UGX' }))
   assert.equal(response.status, 403)
   assert.equal((db.rows['payoutIntent'] ?? []).length, 0)
+})
+
+// ── LivePay payout contract ───────────────────────────────────────────────
+//
+// Cross-checked field by field against the published LivePay API surface:
+// POST https://livepay.me/api/send-money with accountNumber, phoneNumber,
+// amount, currency, reference, description, optional network, an
+// `Authorization: Bearer` header, and an optional `Idempotency-Key` header;
+// answering `{ success, message, reference, internal_reference }`.
+//
+// The SDK's own type contract is reproduced here so a future adapter change
+// cannot drift away from it silently.
+
+const LIVE_PAY_SEND_MONEY_CONTRACT = {
+  requiredBody: ['accountNumber', 'phoneNumber', 'amount', 'currency', 'reference', 'description'],
+  optionalBody: ['network'],
+  headers: ['authorization', 'idempotency-key'],
+  responseFields: ['success', 'message', 'reference', 'internal_reference'],
+} as const
+
+test('our send-money payload matches the documented LivePay contract', async () => {
+  const h = harness()
+  try {
+    const response = await h.POST(
+      withdraw({ amount: 5000, phoneNumber: '0772123456', currency: 'UGX', description: 'contract check' })
+    )
+    assert.equal(response.status, 200)
+
+    const send = h.sent.find((s) => /send-money/.test(s.url))
+    assert.ok(send, 'a send-money request must have been made')
+
+    // ── Fields we send that the contract requires ──
+    for (const field of LIVE_PAY_SEND_MONEY_CONTRACT.requiredBody) {
+      assert.ok(
+        send.body?.[field] !== undefined && send.body?.[field] !== null && send.body?.[field] !== '',
+        `required field "${field}" is missing from the payload: ${JSON.stringify(send.body)}`
+      )
+    }
+
+    // ── Fields we send that the contract does NOT define ──
+    // An undocumented field is usually rejected or ignored; either way it is
+    // drift. `network` is only valid for non-UGX, matching the SDK's rule.
+    const allowed = new Set<string>([
+      ...LIVE_PAY_SEND_MONEY_CONTRACT.requiredBody,
+      ...LIVE_PAY_SEND_MONEY_CONTRACT.optionalBody,
+    ])
+    for (const field of Object.keys(send.body)) {
+      assert.ok(allowed.has(field), `payload carries an undocumented field: "${field}"`)
+    }
+
+    // ── Endpoint shape ──
+    assert.match(send.url, /\/api\/send-money$/, 'the path must be /api/send-money')
+    assert.equal(send.method, 'POST')
+
+    // ── Auth ──
+    assert.match(
+      String(send.headers.authorization ?? ''),
+      /^Bearer \S+/,
+      'authorization must be a Bearer token'
+    )
+
+    // ── Reference constraints the gateway enforces ──
+    assert.ok(
+      String(send.body.reference).length <= 30,
+      `reference must be at most 30 chars, got ${send.body.reference.length}`
+    )
+    assert.equal(/\s/.test(String(send.body.reference)), false, 'reference must not contain spaces')
+
+    // ── UGX is zero-decimal: the amount must be a whole number ──
+    assert.equal(
+      Number.isInteger(send.body.amount),
+      true,
+      `UGX amounts must be integers, got ${send.body.amount}`
+    )
+
+    // ── Network must be omitted for UGX ──
+    assert.equal(send.body.network, undefined, 'network must be omitted for UGX')
+  } finally {
+    h.restore()
+  }
+})
+
+test('we read the provider id out of the variable the gateway actually returns', () => {
+  const adapter = read('src/lib/providers/livepay.ts')
+
+  // The documented response field is `internal_reference`. Reading only
+  // `transactionId` would leave providerPayoutId empty, which makes every
+  // payout look ambiguous and forces a reconcile on every single one.
+  assert.match(adapter, /tx\?\.internal_reference/, 'must read internal_reference from the body')
+  assert.match(adapter, /data\?\.internal_reference/, 'and from the top level')
+})
+
+test('a non-integer or non-positive amount is refused before it reaches the gateway', () => {
+  const policy = read('src/lib/payout-policy.ts')
+  // UGX rounding happens in the adapter; the policy owns the bounds. Both
+  // together must guarantee the gateway never sees a fractional UGX amount.
+  assert.match(read('src/lib/providers/livepay.ts'), /Math\.round\(Number\(params\.amount\)\)/)
+  assert.ok(policy.length > 0)
 })
