@@ -34,6 +34,7 @@
 
 import { db } from './db'
 import { getPaymentProvider } from './providers'
+import type { PaymentProvider } from './providers/types'
 import { resolveTenantOrPlatformCredentials } from './tenant-credentials'
 import { resolvePartnerWebhookUrl } from './constants'
 import { toMinorUnits, minorUnitsToDecimalString, fromMinorUnits } from './money'
@@ -247,9 +248,33 @@ export async function reversePayoutDebit(input: {
   amountMinor: bigint
   reason: string
 }): Promise<{ credited: boolean; walletId: string | null }> {
+  // A reversal moves money IN. A zero or negative amount would either be a
+  // no-op or - worse - a negative increment, which the database happily accepts
+  // and which silently DEBITS the wallet a second time. Refuse it here rather
+  // than trusting every caller to have validated; `payout.amount` is a Decimal
+  // read back from the row and is the only thing this value is built from.
+  if (input.amountMinor <= 0n) {
+    console.error(
+      `[payouts] REFUSED reversal of ${input.payoutIntentId}: amountMinor=${input.amountMinor.toString()} ` +
+        `(reason="${input.reason}") — a reversal must be strictly positive`
+    )
+    return { credited: false, walletId: null }
+  }
+
   const outKey = `${input.payoutIntentId}:payout_out`
   const debit = await db.ledgerEntry.findUnique({ where: { idempotencyKey: outKey } })
   if (!debit) return { credited: false, walletId: null }
+
+  // The debited amount is the authority, not the caller's. If a caller ever
+  // passes a different figure (a partial reversal, a currency mix-up) this
+  // catches it before the wallet is touched.
+  if (debit.amountMinor !== input.amountMinor) {
+    console.error(
+      `[payouts] REFUSED reversal of ${input.payoutIntentId}: caller asked for ` +
+        `${input.amountMinor.toString()} but the debit was ${debit.amountMinor.toString()} minor units`
+    )
+    return { credited: false, walletId: debit.walletId }
+  }
 
   const reversalKey = `${input.payoutIntentId}:payout_reversal`
   const already = await db.ledgerEntry.findUnique({ where: { idempotencyKey: reversalKey } })
@@ -483,6 +508,49 @@ export async function settlePayoutFailure(input: {
   if (!payout) return { reversed: false, intentStatus: 'unknown' }
 
   const amountMinor = toMinorUnits(Number(payout.amount), payout.currency)
+
+  // ── A settled payout can never be failed (and therefore never refunded) ────
+  //
+  // This check is what stands between a late/garbled "failed" callback and a
+  // double payout. The sequence it prevents:
+  //
+  //   1. provider pays the member, success settles, wallet keeps the debit;
+  //   2. a *failure* for the same reference arrives (provider retry with a
+  //      stale status, a mis-routed callback, a reconciliation race);
+  //   3. this function credits the debit back.
+  //
+  // The tenant would then hold the money AND the member would have received it.
+  // `settlePayoutSuccess` already refuses the mirror case (success after
+  // failed) and records it as `disputed`; this is the same rule in this
+  // direction, and it must run BEFORE `reversePayoutDebit`, whose only guard
+  // today is its own idempotency key (`:payout_reversal`) — which does not stop
+  // a first-time reversal on a payout that actually succeeded.
+  if (payout.status === 'success') {
+    const alreadyDisputed = await db.payoutTransaction.findFirst({
+      where: { payoutIntentId: payout.id, status: 'disputed' },
+      select: { id: true },
+    })
+    if (!alreadyDisputed) {
+      await db.payoutTransaction.create({
+        data: {
+          payoutIntentId: payout.id,
+          status: 'disputed',
+          rawProviderResponse: safeJsonStringify({
+            reason: input.reason,
+            providerStatus: input.providerStatus,
+          }),
+          note:
+            'FAILURE_AFTER_SUCCESS | provider reported failure for a payout already settled as ' +
+            'successful — debit NOT reversed, manual reconciliation required',
+        },
+      })
+    }
+    console.error(
+      `[payouts] REFUSED to reverse a settled payout ${payout.reference}: ` +
+        `provider later reported "${input.providerStatus ?? input.reason}"`
+    )
+    return { reversed: false, intentStatus: 'success' }
+  }
 
   const updated = await db.payoutIntent.updateMany({
     where: { id: payout.id, status: { notIn: ['success'] } },
@@ -922,11 +990,36 @@ export async function reconcileSinglePayoutById(
     }
   }
 
-  const statusResult = await providerClient.checkPayoutStatus(
-    payout.reference,
-    payout.currency,
-    payout.providerPayoutId || undefined
-  )
+  // A provider that throws (network, DNS, a malformed body) must not abort the
+  // caller's whole sweep: `reconcileProcessingPayouts` polls these in a loop and
+  // reports `strandedBeyondWindow` for anything it never reaches. An exception
+  // here used to propagate out of the sweep entirely, so one bad row could stop
+  // every other in-flight payout from being reconciled — including the
+  // `ambiguous` ones whose money state is unknown. Treat it as "not confirmed".
+  let statusResult: Awaited<ReturnType<NonNullable<PaymentProvider['checkPayoutStatus']>>>
+  try {
+    statusResult = await providerClient.checkPayoutStatus(
+      payout.reference,
+      payout.currency,
+      payout.providerPayoutId || undefined
+    )
+  } catch (pollErr: any) {
+    console.warn(
+      `[payouts] Status poll threw for ${payout.reference} — leaving it in "${payout.status}":`,
+      pollErr?.message || pollErr
+    )
+    await db.payoutIntent
+      .update({ where: { id: payout.id }, data: { lastPolledAt: new Date() } })
+      .catch(() => {})
+    return {
+      payoutIntentId: payout.id,
+      reference: payout.reference,
+      status: payout.status,
+      failureReason: payout.failureReason,
+      transitioned: false,
+      providerFailureReason: `POLL_THREW: ${pollErr?.message || 'unknown error'}`,
+    }
+  }
 
   await db.payoutIntent
     .update({ where: { id: payout.id }, data: { lastPolledAt: new Date() } })

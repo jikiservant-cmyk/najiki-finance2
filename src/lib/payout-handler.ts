@@ -145,6 +145,54 @@ export async function handleCreatePayout(request: Request) {
       where: { applicationId: application.id, idempotencyKey: validatedBody.idempotencyKey },
     })
     if (existing) {
+      // ── Ambiguous and failed rows are TERMINAL for this key ────────────────
+      //
+      // Returning `duplicate: true` with a `failed` status reads to a partner as
+      // "that attempt failed, so this key is spent and I may retry with a new
+      // one" — and a new key sends the money a second time. The safe contract is
+      // stricter:
+      //
+      //   • `failed`    — the debit was reversed, so the partner must use a NEW
+      //                   key to genuinely try again; a silent `duplicate` would
+      //                   hide that the first attempt did nothing.
+      //   • `ambiguous` — money MAY have moved. This key must never produce a
+      //                   second send under any circumstances.
+      //
+      // Both are refused with an explicit code so the partner cannot mistake a
+      // replay for a fresh attempt.
+      const isTerminal = existing.status === 'success' || existing.status === 'failed'
+      if (existing.ambiguous && !isTerminal) {
+        return NextResponse.json(
+          {
+            error:
+              'This withdrawal is already in flight with an unconfirmed outcome. It is being ' +
+              'reconciled automatically — polling this key is safe, sending it again is not.',
+            code: 'PAYOUT_IDEMPOTENCY_AMBIGUOUS',
+            payoutId: existing.id,
+            reference: existing.reference,
+            status: existing.status,
+            ambiguous: true,
+            duplicate: true,
+          },
+          { status: 409 }
+        )
+      }
+      if (existing.status === 'failed') {
+        return NextResponse.json(
+          {
+            error:
+              'This withdrawal ended as failed and its debit was reversed. A retry needs a new ' +
+              'idempotencyKey, so the two attempts stay distinguishable in the ledger.',
+            code: 'PAYOUT_IDEMPOTENCY_SPENT',
+            payoutId: existing.id,
+            reference: existing.reference,
+            status: 'failed',
+            failureReason: existing.failureReason ?? null,
+            duplicate: true,
+          },
+          { status: 409 }
+        )
+      }
       return NextResponse.json({
         payoutId: existing.id,
         reference: existing.reference,
@@ -619,15 +667,25 @@ export async function handleCancelPayout(request: Request, reference: string) {
       )
     }
 
-    const reversal = await reversePayoutDebit({
-      payoutIntentId: payout.id,
-      currency: payout.currency,
-      amountMinor: toMinorUnits(Number(payout.amount), payout.currency),
-      reason: 'Cancelled by partner before the provider was called',
-    })
-
-    await db.payoutIntent.update({
-      where: { id: payout.id },
+    // ── Claim the payout BEFORE giving the money back ──────────────────────
+    //
+    // The check above is a read, so it can be stale by the time we act: a send
+    // may still be in flight (the row is `pending`, no provider id yet) and
+    // land its `processing`/`success` write microseconds later. Refunding
+    // first and marking second would then hand the wallet its money back while
+    // the member also receives it.
+    //
+    // This conditional update is the claim. It only succeeds while the row is
+    // still `pending` AND still has no provider id, which is exactly the state
+    // in which nothing has been handed over. If it affects 0 rows, the send won
+    // the race — so the cancellation is refused and the payout is left to
+    // reconcile instead of being refunded on a guess.
+    const claimed = await db.payoutIntent.updateMany({
+      where: {
+        id: payout.id,
+        status: 'pending',
+        providerPayoutId: null,
+      },
       data: {
         status: 'failed',
         failureReason: 'Cancelled by partner before the provider was called',
@@ -635,6 +693,28 @@ export async function handleCancelPayout(request: Request, reference: string) {
         ambiguous: false,
       },
     })
+
+    if (claimed.count === 0) {
+      return NextResponse.json(
+        {
+          error:
+            'This payout was handed to the provider while the cancellation was being processed, ' +
+            'so it can no longer be cancelled. It will be reconciled to success or failed automatically — do not send it again.',
+          code: 'PAYOUT_CANCEL_RACED_PROVIDER',
+          status: 'processing',
+        },
+        { status: 409 }
+      )
+    }
+
+    // Safe now: the row is ours and provably never reached the provider.
+    const reversal = await reversePayoutDebit({
+      payoutIntentId: payout.id,
+      currency: payout.currency,
+      amountMinor: toMinorUnits(Number(payout.amount), payout.currency),
+      reason: 'Cancelled by partner before the provider was called',
+    })
+
     await db.payoutTransaction.create({
       data: {
         payoutIntentId: payout.id,

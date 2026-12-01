@@ -182,9 +182,19 @@ a duplicate returns the original with `duplicate: true`.
 | `200` | Accepted (check `ambiguous`), or `duplicate: true` for a repeated key |
 | `400` | Validation failure — bad amount, phone, currency, or missing `tenantCode` |
 | `401` | Missing or unknown API key |
-| `409` | Insufficient balance or amount outside the configured bounds |
+| `409` | Insufficient balance, out of bounds, or a **spent idempotency key** |
 | `422` | The provider refused it; the debit has already been reversed |
 | `503` | No active provider, or the tenant has no provider credentials |
+
+**Idempotency rules.** Replaying a key never sends money twice. What comes back
+depends on where the original ended up:
+
+| Original state | Response |
+| --- | --- |
+| `success` | `200`, `duplicate: true`, the original payout |
+| `pending` / `processing` | `200`, `duplicate: true`, the original payout |
+| `processing` + `ambiguous: true` | `409 PAYOUT_IDEMPOTENCY_AMBIGUOUS` — money may have moved; **poll, never resend** |
+| `failed` | `409 PAYOUT_IDEMPOTENCY_SPENT` — the debit was reversed; retry with a **new** key |
 
 Concurrency safety comes from ordering: the wallet is debited with a conditional
 `UPDATE ... WHERE balanceMinor >= amount` *before* the provider is called, so two

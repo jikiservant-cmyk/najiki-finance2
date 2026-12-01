@@ -198,3 +198,49 @@ SELECT pg_temp.enable_rls_if_table_exists('"payout_notifications"');
 SELECT pg_temp.revoke_api_roles_if_table_exists('"payout_intents"');
 SELECT pg_temp.revoke_api_roles_if_table_exists('"payout_transactions"');
 SELECT pg_temp.revoke_api_roles_if_table_exists('"payout_notifications"');
+
+-- ── 5. Money-path guards ────────────────────────────────────────────────────
+-- These hold even if the application has a bug, which is the point: an
+-- application-level check protects the paths you remembered, a constraint
+-- protects the ones you did not.
+
+-- A zero amount is a no-op that still writes a ledger row; a negative amount
+-- turns a debit into a credit. Neither may be storable.
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'payout_intents_amount_positive') THEN
+        ALTER TABLE "payout_intents"
+            ADD CONSTRAINT "payout_intents_amount_positive" CHECK ("amount" > 0);
+    END IF;
+
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'ledger_entries_amount_positive') THEN
+        ALTER TABLE "ledger_entries"
+            ADD CONSTRAINT "ledger_entries_amount_positive" CHECK ("amount_minor" > 0);
+    END IF;
+
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'payment_intents_amount_positive') THEN
+        ALTER TABLE "payment_intents"
+            ADD CONSTRAINT "payment_intents_amount_positive" CHECK ("amount" > 0);
+    END IF;
+END $$;
+
+-- Keep `updated_at` truthful without application cooperation. No Prisma
+-- relation has a trigger, so a row updated by a raw statement would otherwise
+-- carry a stale timestamp — and the reconciliation sweep orders by it.
+CREATE OR REPLACE FUNCTION public.touch_updated_at()
+RETURNS trigger AS $touch$
+BEGIN
+    NEW."updated_at" := now();
+    RETURN NEW;
+END;
+$touch$ LANGUAGE plpgsql;
+
+DROP TRIGGER IF EXISTS "payout_intents_touch_updated_at" ON "payout_intents";
+CREATE TRIGGER "payout_intents_touch_updated_at"
+    BEFORE UPDATE ON "payout_intents"
+    FOR EACH ROW EXECUTE FUNCTION public.touch_updated_at();
+
+DROP TRIGGER IF EXISTS "payout_notifications_touch_updated_at" ON "payout_notifications";
+CREATE TRIGGER "payout_notifications_touch_updated_at"
+    BEFORE UPDATE ON "payout_notifications"
+    FOR EACH ROW EXECUTE FUNCTION public.touch_updated_at();
