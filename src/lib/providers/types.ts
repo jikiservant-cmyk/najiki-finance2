@@ -175,5 +175,3 @@ export interface ParsedWebhook {
   metadata?: Record<string, any>
   failureReason?: string
 }
-
-// touched to isolate a CI typecheck failure (reverted in the next commit)

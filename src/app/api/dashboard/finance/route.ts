@@ -144,10 +144,22 @@ export async function GET(request: Request) {
         }),
       ])
 
-    const reportingCurrency = pickPrimaryCurrency([
-      ...walletRows.map((w) => w.currency),
-      ...paymentRows.map((p) => p.currency),
-    ])
+    // `pickPrimaryCurrency` takes rows with a `count` and only considers a
+    // currency with count > 0, so the weights are built explicitly: wallets
+    // matter most (they are the balances being reported), then recent
+    // collections.
+    const currencyWeights = new Map<string, number>()
+    for (const wallet of walletRows) {
+      const code = String(wallet.currency || '').toUpperCase()
+      if (code) currencyWeights.set(code, (currencyWeights.get(code) ?? 0) + 5)
+    }
+    for (const payment of paymentRows) {
+      const code = String(payment.currency || '').toUpperCase()
+      if (code) currencyWeights.set(code, (currencyWeights.get(code) ?? 0) + 1)
+    }
+    const reportingCurrency = pickPrimaryCurrency(
+      Array.from(currencyWeights.entries()).map(([currency, count]) => ({ currency, count }))
+    )
 
     // Plain function (not a generic arrow): the generic version let TypeScript
     // infer the element type from the first call site and then reject the
