@@ -400,3 +400,15 @@ apps/, packages/       Reserved for future modular-monolith extraction (see ARCH
 - The dashboard reads data through session-gated API routes only; no
   browser-side Supabase table access (which would require either RLS-off or a
   public Realtime policy).
+- Every table in `public` has Row Level Security enabled, and the `anon` and
+  `authenticated` roles hold **no** table privileges except a column-limited
+  `SELECT` on `admin_profiles` (`id, tenant_id, created_at, updated_at` —
+  `role` excluded, no write privileges). Both walls are in place deliberately:
+  a grant without a policy reaches nothing, and a policy without a grant is
+  never evaluated. Verified live: `SET LOCAL role anon` then
+  `SELECT count(*) FROM admin_profiles` returns 0.
+- `/api/debug/livepay-ping` can fire a **real** mobile-money collect request, so
+  it is super-admin only, takes no credential from the query string, returns no
+  stack traces, and requires an explicit `&send=true` — a plain GET only reads
+  the provider balance and reports what it would do. Its guards are asserted in
+  `tests/debug-route-guards.test.ts`.

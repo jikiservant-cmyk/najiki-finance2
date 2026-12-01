@@ -106,3 +106,36 @@ this file was written:
 npx prisma migrate deploy      # CI/CD or release step — never `db push` in production
 npx tsx scripts/harden-database.ts   # RLS + revoke anon/authenticated grants, then verify
 ```
+
+## A migration applied before its history row exists
+
+`20261201_payouts` was executed against the live database **by hand** (through
+the Supabase SQL editor) before Prisma had a record of it. The schema was fully
+in place — 20 columns on `payout_intents`, 6 foreign keys, `touch_updated_at()`
+and all three triggers — but `_prisma_migrations` had no row for it.
+
+That is a trap: `migrate deploy` compares files against history, sees a
+migration it believes was never applied, and runs it. `20261201_payouts` uses
+`CREATE TABLE "payout_intents"` without `IF NOT EXISTS` (only its CHECK
+constraints are guarded), so the deploy would have died on
+`relation "payout_intents" already exists` — taking the release pipeline with
+it, at the worst possible moment.
+
+Resolved on 2026-12-01 by recording the migration in the shape Prisma writes,
+with the real `sha256` of the file:
+
+```sql
+INSERT INTO public._prisma_migrations
+  (id, checksum, migration_name, started_at, finished_at, applied_steps_count)
+VALUES (gen_random_uuid()::text, '<sha256 of migration.sql>', '20261201_payouts', now(), now(), 1);
+```
+
+`checksum` matters as much as the row. Prisma stores the SHA-256 of
+`migration.sql` and refuses to proceed when the file no longer matches what is
+recorded — so a placeholder checksum would have swapped the "already exists"
+failure for a "migration was modified after it was applied" failure.
+`sha256sum prisma/migrations/*/migration.sql` reproduces every value. All four
+recorded migrations were verified to match their files exactly.
+
+If you ever apply SQL directly to production again, add the history row in the
+same session, or the next deploy will try to re-run it.
