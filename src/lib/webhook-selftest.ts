@@ -57,6 +57,8 @@ export type SelfTestVerdict =
   | 'rate-limited'
   /** 5xx — the endpoint is broken, independently of the signature. */
   | 'endpoint-error'
+  /** Any other 4xx — the endpoint understood us and declined the payload. */
+  | 'payload-rejected'
   /** Never reached: DNS, TLS, refused, timeout. */
   | 'unreachable'
   /** Refused by our own SSRF/placeholder guard before a socket was opened. */
@@ -151,7 +153,35 @@ export function classifySelfTestStatus(
   if (statusCode === 404 || statusCode === 405) return { verdict: 'endpoint-missing', ok: false }
   if (statusCode === 408 || statusCode === 429) return { verdict: 'rate-limited', ok: false }
   if (statusCode >= 500) return { verdict: 'endpoint-error', ok: false }
-  return { verdict: 'endpoint-error', ok: false }
+  // A 4xx that is not 401/403/404/405/408/429 is a well-formed refusal: the
+  // endpoint was reached, the signature was not the complaint, and the payload
+  // was. Reporting it as a 5xx told operators to go hunting for a server crash
+  // that never happened.
+  return { verdict: 'payload-rejected', ok: false }
+}
+
+/**
+ * What to call the partner application in operator-facing text.
+ *
+ * Every verdict used to hardcode "the Church app", so a SACCO operator testing
+ * their endpoint was told to go and read the Church's logs. The application
+ * code is always available, so the copy now names the app actually under test.
+ */
+/** The application's name alone, for starting a sentence: "sacco app". */
+export function applicationName(applicationCode: string): string {
+  const code = String(applicationCode || '').trim()
+  return code ? `${code} app` : 'application'
+}
+
+/** The name inside a sentence: "the sacco app". */
+export function describeApplication(applicationCode: string): string {
+  return `the ${applicationName(applicationCode)}`
+}
+
+/** Sentence case, for a headline that begins with the app name. */
+function capitalised(applicationCode: string): string {
+  const name = applicationName(applicationCode)
+  return name.charAt(0).toUpperCase() + name.slice(1)
 }
 
 function explain(result: {
@@ -159,15 +189,18 @@ function explain(result: {
   statusCode?: number
   /** Overrides the stock text, for network failures where the message matters. */
   detail?: string
+  /** The application under test, so the copy names the right partner. */
+  applicationCode?: string
 }): Pick<SelfTestResult, 'headline' | 'detail' | 'nextSteps'> {
+  const app = describeApplication(result.applicationCode ?? '')
   switch (result.verdict) {
     case 'accepted':
       return {
-        headline: 'Accepted — a correctly signed notification reached the Church app',
+        headline: `Accepted — a correctly signed notification reached ${app}`,
         detail: `The endpoint answered ${result.statusCode}. It accepted a signature made with the secret stored here, so the secret and the endpoint path are both correct.`,
         nextSteps: [
           'Send the bad-signature test too: if that is also accepted, the endpoint is not verifying and anyone can post forged payments to it.',
-          'The Church app should ignore deliveries whose body has event="webhook.test" — these are not payments.',
+          `${app} should ignore deliveries whose body has event="webhook.test" — these are not payments.`,
         ],
       }
     case 'rejected-as-expected':
@@ -178,11 +211,11 @@ function explain(result: {
       }
     case 'signature-rejected':
       return {
-        headline: 'The signature was refused — the Church app has a different secret',
-        detail: `The endpoint answered ${result.statusCode} even though the request was signed with this application's stored secret. The Church app is verifying with a different secret: either the value configured there differs (a typo, an old copy, a rotation they were never told about), or its verifier is comparing against a different string, e.g. its NAJIKI_API_KEY.`,
+        headline: `The signature was refused — ${app} has a different secret`,
+        detail: `The endpoint answered ${result.statusCode} even though the request was signed with this application's stored secret. ${app} is verifying with a different secret: either the value configured there differs (a typo, an old copy, a rotation they were never told about), or its verifier is comparing against a different string, e.g. its NAJIKI_API_KEY.`,
         nextSteps: [
-          'Reveal the secret here, copy it, and paste it into the Church app as NAJIKI_WEBHOOK_SECRET.',
-          'If the Church app has not set NAJIKI_WEBHOOK_SECRET and falls back to the API key, rotate the API key and give them that value instead.',
+          `Reveal the secret here, copy it, and paste it into ${app} as NAJIKI_WEBHOOK_SECRET.`,
+          `If ${app} has not set NAJIKI_WEBHOOK_SECRET and falls back to the API key, rotate the API key and give them that value instead.`,
           'Check that the verifier signs `${timestamp}.${rawBody}` — the dot, the timestamp first, the exact bytes received.',
         ],
       }
@@ -192,7 +225,7 @@ function explain(result: {
         detail: `A request signed with a key that is not this application\'s secret was answered ${result.statusCode}. The endpoint is reachable but it is not comparing the HMAC, so anyone who learns its URL can post a fake success notification and have a payment credited that never happened.`,
         nextSteps: [
           'Do not go live on this endpoint until the verifier rejects bad signatures.',
-          'In the Church app, verify X-Najiki-Signature against HMAC-SHA256(secret, `${timestamp}.${body}`) and reject anything that does not match.',
+          `In ${app}, verify X-Najiki-Signature against HMAC-SHA256(secret, \`\${timestamp}.\${body}\`) and reject anything that does not match.`,
           'Also check the timestamp is within a few minutes, so a captured delivery cannot be replayed.',
         ],
       }
@@ -202,7 +235,7 @@ function explain(result: {
         detail:
           'The host answered, but the path is wrong or does not accept POST. This is not a secret problem: no verifier was reached.',
         nextSteps: [
-          'Set the webhook path to /api/webhooks/najiki unless the Church app exposes something else.',
+          `Set the webhook path to /api/webhooks/najiki unless ${app} exposes something else.`,
           'Do not rely on the legacy /api/internal/payment-completed auto-heal: it only triggers on 404/405 from that exact path.',
         ],
       }
@@ -211,14 +244,26 @@ function explain(result: {
         headline: `The endpoint is throttling us (HTTP ${result.statusCode})`,
         detail:
           'This is not a signature failure. The endpoint asked us to slow down or timed out; the secret may well be correct.',
-        nextSteps: ['Re-run the test in a minute.', 'Raise the rate limit on the Church app endpoint for the gateway IP.'],
+        nextSteps: ['Re-run the test in a minute.', `Raise the rate limit on ${app} endpoint for the gateway IP.`],
       }
     case 'endpoint-error':
       return {
-        headline: `The endpoint returned an error (HTTP ${result.statusCode})`,
+        headline: `${capitalised(result.applicationCode ?? '')} returned a server error (HTTP ${result.statusCode})`,
+        detail: `${app} itself failed while handling the request — its own verifier threw, or a dependency is down. The secret and the path cannot be judged from a 5xx.`,
+        nextSteps: [
+          `Check ${app} logs for this delivery id.`,
+          'The response body below is what it returned.',
+        ],
+      }
+    case 'payload-rejected':
+      return {
+        headline: `${capitalised(result.applicationCode ?? '')} received the test and refused the payload (HTTP ${result.statusCode})`,
         detail:
-          'The secret and the path cannot be judged from a 5xx. The Church app itself is failing while handling the request — likely its own verifier threw, or a dependency is down.',
-        nextSteps: ['Check the Church app logs for this delivery id.', 'The response body below is what it returned.'],
+          `This is not a secret or path problem: a 4xx that is not 401/403 means ${app} read the request, did not object to the signature, and then rejected the body. The self-test body is deliberately not payment-shaped (event="webhook.test", no reference), so a handler that requires a payment reference will answer exactly like this.`,
+        nextSteps: [
+          `Check ${app} logs for this delivery id and read the response body below — it usually names the missing field.`,
+          `If ${app} requires a payment-shaped body, it should special-case event="webhook.test" and answer 2xx instead. Do not send fake payment bodies to make this test pass.`,
+        ],
       }
     case 'unreachable':
       return {
@@ -234,7 +279,7 @@ function explain(result: {
         headline: 'The URL was refused before any request was sent',
         detail: result.detail ?? 'The outbound URL guard refused this endpoint.',
         nextSteps: [
-          'A placeholder domain (e.g. church.yourdomain.com) or a private/loopback address is never delivered to. Set the real public host.',
+          `A placeholder domain (e.g. ${result.applicationCode ?? 'app'}.yourdomain.com) or a private/loopback address is never delivered to. Set the real public host.`,
         ],
       }
   }
@@ -273,7 +318,7 @@ export async function runWebhookSelfTest(input: SelfTestInput): Promise<SelfTest
       'No signing secret is stored for this application, so a signed test cannot be sent and notifications would go out unsigned.'
     return {
       ...base,
-      ...explain({ verdict: 'blocked', detail }),
+      ...explain({ verdict: 'blocked', detail, applicationCode: input.applicationCode }),
       verdict: 'blocked',
       detail,
       nextSteps: ['Rotate the webhook secret to create one, then run the test again.'],
@@ -284,7 +329,7 @@ export async function runWebhookSelfTest(input: SelfTestInput): Promise<SelfTest
     const detail = 'No base URL or webhook path is configured, so there is nowhere to send the test.'
     return {
       ...base,
-      ...explain({ verdict: 'blocked', detail }),
+      ...explain({ verdict: 'blocked', detail, applicationCode: input.applicationCode }),
       verdict: 'blocked',
       detail,
       nextSteps: ['Set the base URL and webhook path, save, then run the test again.'],
@@ -297,7 +342,7 @@ export async function runWebhookSelfTest(input: SelfTestInput): Promise<SelfTest
     const detail = `Refused by the outbound URL guard: ${error?.message ?? 'unsafe URL'}.`
     return {
       ...base,
-      ...explain({ verdict: 'blocked', detail }),
+      ...explain({ verdict: 'blocked', detail, applicationCode: input.applicationCode }),
       verdict: 'blocked',
       detail,
     }
@@ -347,7 +392,7 @@ export async function runWebhookSelfTest(input: SelfTestInput): Promise<SelfTest
       signature,
       headers,
       locallyValid,
-      ...explain({ verdict: 'unreachable', detail }),
+      ...explain({ verdict: 'unreachable', detail, applicationCode: input.applicationCode }),
       detail,
     }
   }
@@ -367,7 +412,7 @@ export async function runWebhookSelfTest(input: SelfTestInput): Promise<SelfTest
     responseSnippet,
   }
 
-  return { ...result, ...explain({ verdict, statusCode }) }
+  return { ...result, ...explain({ verdict, statusCode, applicationCode: input.applicationCode }) }
 }
 
 /** A curl command the operator can paste anywhere to replay the same request. */
