@@ -136,10 +136,15 @@ ALTER TABLE "payout_intents"
     FOREIGN KEY ("application_id") REFERENCES "applications"("id")
     ON DELETE RESTRICT ON UPDATE CASCADE;
 
+-- `tenant_id` is optional, so Prisma's default action for this relation is
+-- SET NULL — matching `payment_intents_tenant_id_fkey`, not the RESTRICT used
+-- for the required relations above. Declaring RESTRICT here would be safe but
+-- would disagree with the schema and surface as drift on the next
+-- `prisma migrate diff`.
 ALTER TABLE "payout_intents"
     ADD CONSTRAINT "payout_intents_tenant_id_fkey"
     FOREIGN KEY ("tenant_id") REFERENCES "tenants"("id")
-    ON DELETE RESTRICT ON UPDATE CASCADE;
+    ON DELETE SET NULL ON UPDATE CASCADE;
 
 ALTER TABLE "payout_intents"
     ADD CONSTRAINT "payout_intents_provider_id_fkey"
@@ -161,8 +166,15 @@ ALTER TABLE "payout_notifications"
     FOREIGN KEY ("application_id") REFERENCES "applications"("id")
     ON DELETE RESTRICT ON UPDATE CASCADE;
 
--- `ledger_entries.payout_intent_id` is the one nullable relation (collection
--- entries leave it NULL), so RESTRICT is expressed by the default action.
+-- `ledger_entries.payout_intent_id` is nullable (collection entries leave it
+-- NULL), so — exactly like the existing `ledger_entries_payment_intent_id_fkey`
+-- — the relation is SET NULL on delete. This constraint is what makes the
+-- payout column a real reference rather than an informal one; without it the
+-- schema and the database disagree.
+ALTER TABLE "ledger_entries"
+    ADD CONSTRAINT "ledger_entries_payout_intent_id_fkey"
+    FOREIGN KEY ("payout_intent_id") REFERENCES "payout_intents"("id")
+    ON DELETE SET NULL ON UPDATE CASCADE;
 
 -- ── 4. Harden the new public tables ─────────────────────────────────────────
 -- These hold customer phone numbers and money movements, and they are created
