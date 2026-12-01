@@ -290,6 +290,67 @@ async function handleAlerts(request: Request) {
       })
     }
 
+    // ── 5b. Withdrawals that need a human ───────────────────────────────────
+    // Two shapes matter and neither is a backlog count:
+    //
+    //   • `ambiguous` payouts — the provider may or may not have moved money.
+    //     These reconcile themselves, but if any have been sitting for more than
+    //     an hour the provider is not answering and somebody must look.
+    //   • `unbacked` payouts — a withdrawal paid out of a wallet with no
+    //     recorded collections (only possible in PAYOUT_LEDGER_MODE=shadow).
+    //     Each one is money leaving that the ledger cannot account for.
+    try {
+      const oneHourAgo = new Date(Date.now() - 60 * 60 * 1000)
+
+      const [stuckAmbiguous, unbackedCount] = await Promise.all([
+        db.payoutIntent.count({
+          where: {
+            status: { in: ['pending', 'processing'] },
+            ambiguous: true,
+            createdAt: { lt: oneHourAgo },
+          },
+        }),
+        db.payoutIntent.count({
+          where: { metadata: { contains: '"fundingStatus":"unbacked"' } },
+        }),
+      ])
+
+      metrics.ambiguousPayouts = stuckAmbiguous
+      metrics.unbackedPayouts = unbackedCount
+
+      if (stuckAmbiguous > 0) {
+        alerts.push({
+          id: 'ambiguous-payouts',
+          severity: 'critical',
+          title: `${stuckAmbiguous} withdrawal(s) unresolved for over an hour`,
+          detail:
+            'The provider may have moved this money and has not confirmed it. Do NOT retry these ' +
+            'payouts. Check the provider dashboard for the destination numbers and reconcile by ' +
+            'reference, then let the sweep settle them.',
+          value: stuckAmbiguous,
+          threshold: 0,
+        })
+      }
+
+      if (unbackedCount > 0) {
+        alerts.push({
+          id: 'unbacked-payouts',
+          severity: 'warning',
+          title: `${unbackedCount} withdrawal(s) paid from an unbacked wallet`,
+          detail:
+            'PAYOUT_LEDGER_MODE=shadow allowed these because the wallet had no ledger history. ' +
+            'If PAYOUT_LEDGER_MODE=shadow is still set, unset it once the migration backlog is paid so ' +
+            'every withdrawal is backed by recorded collections.',
+          value: unbackedCount,
+          threshold: 0,
+        })
+      }
+    } catch (error: any) {
+      // A missing `payout_intents` table (deploy before `migrate deploy`) must
+      // not take down the alerting worker — that would hide every other alert.
+      console.error('[alerts] payout checks failed:', error)
+    }
+
     // ── 6. Notify ───────────────────────────────────────────────────────────
     let notified = false
     let notifyError: string | undefined

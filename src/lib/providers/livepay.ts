@@ -4,7 +4,10 @@ import {
   InitiatePaymentParams,
   InitiatePaymentResponse,
   PaymentStatusResponse,
+  ProviderBalanceResponse,
   ParsedWebhook,
+  SendPayoutParams,
+  SendPayoutResponse,
 } from './types'
 import crypto from 'crypto'
 import http from 'http'
@@ -515,6 +518,273 @@ export class LivePayProvider implements PaymentProvider {
     }
   }
 
+  /**
+   * Send money out of the merchant account to a mobile-money wallet.
+   *
+   * LivePay's disbursement endpoint is `POST /send-money` on the same host and
+   * with the same Bearer key as `collect-money`; the payload is the collection
+   * payload with a different path. The response is
+   * `{ success, message, reference, internal_reference }`, where `reference` is
+   * optional in practice — the authoritative correlation key is
+   * `internal_reference`, which is what `/transaction-status` also indexes.
+   *
+   * Three things are deliberately different from `initiatePayment`:
+   *
+   *   1. **A missing `internal_reference` on a 2xx is ambiguous, not success.**
+   *      For a collection, a 200 without an id still means "ask the payer for
+   *      their PIN and we will find out"; for a payout it means money is moving
+   *      and we have no handle on it. The caller must reconcile by reference.
+   *   2. **An `Idempotency-Key` is forwarded.** LivePay honours the header, so a
+   *      retry of the same request cannot pay the same person twice at the rail
+   *      level even if we are retried at ours.
+   *   3. **A proxy refusal before the tunnel is a definite failure**, not an
+   *      ambiguous one: LivePay was never contacted. A timeout after the tunnel
+   *      opened is ambiguous, because the transfer may already be queued.
+   */
+  async sendPayout(params: SendPayoutParams): Promise<SendPayoutResponse> {
+    const rawPhone = String(params.phoneNumber || '').trim()
+    const normalizedPhone = normalizePhone(rawPhone).replace(/[\s\-()]/g, '').replace(/^\+/, '')
+    const currency = String(params.currency || 'UGX').toUpperCase()
+    const normalizedAmount =
+      currency === 'UGX' ? Math.round(Number(params.amount)) : Number(params.amount)
+
+    let safeReference = String(params.reference || '').trim().replace(/\s+/g, '-')
+    if (safeReference.length > 30) safeReference = safeReference.slice(0, 30)
+
+    const payload: Record<string, any> = {
+      accountNumber: this.accountNo,
+      phoneNumber: normalizedPhone,
+      amount: normalizedAmount,
+      currency,
+      reference: safeReference,
+      description: params.description || 'Withdrawal',
+    }
+    if (currency !== 'UGX' && (params as any).network) {
+      payload.network = (params as any).network
+    }
+
+    const viaProxy = Boolean(resolveLivePayProxyUrl())
+    console.log(
+      `[LivePay] send-money → ${this.baseUrl}/api/send-money phone=${normalizedPhone.slice(0, 4)}****${normalizedPhone.slice(-2)} ` +
+        `amount=${normalizedAmount} ${currency} ref=${safeReference} account=${this.accountNo.slice(0, 4)}**** ` +
+        `proxy=${viaProxy ? 'static-ip' : 'direct'} idempotent=${Boolean(params.idempotencyKey)}`
+    )
+
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${this.apiKey}`,
+    }
+    if (params.idempotencyKey) headers['Idempotency-Key'] = params.idempotencyKey
+
+    try {
+      const response = await livePayFetch(`${this.baseUrl}/api/send-money`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(payload),
+        signal: AbortSignal.timeout(20_000),
+      })
+
+      let data: any = null
+      let bodyText = ''
+      try {
+        bodyText = await response.text()
+        data = bodyText ? JSON.parse(bodyText) : {}
+      } catch {
+        console.error(`[LivePay] Non-JSON response from send-money: status=${response.status} body=${bodyText.slice(0, 500)}`)
+        // A 5xx with an unreadable body may still have moved money; a 4xx did
+        // not. Only the 5xx is worth reconciling.
+        return {
+          success: false,
+          status: 'processing',
+          ambiguous: response.status >= 500,
+          failureReason: `LivePay returned non-JSON (status ${response.status}): ${bodyText.slice(0, 200)}`,
+        }
+      }
+
+      console.log(
+        `[LivePay] send-money response status=${response.status} success=${data?.success} ref=${safeReference} ` +
+          `data=${JSON.stringify(data).slice(0, 500)}`
+      )
+
+      const tx = data?.data && typeof data.data === 'object' ? data.data : data
+      const providerPayoutId =
+        tx?.internal_reference ||
+        tx?.transactionId ||
+        data?.internal_reference ||
+        data?.transactionId ||
+        undefined
+
+      if (response.ok && data?.success !== false) {
+        return {
+          success: true,
+          providerPayoutId,
+          status: 'processing',
+          ambiguous: !providerPayoutId,
+          metadata: data,
+          failureReason: !providerPayoutId
+            ? 'LivePay accepted the payout without returning an internal_reference — reconcile by reference before retrying'
+            : undefined,
+        }
+      }
+
+      const livePayError =
+        data?.error || data?.message || data?.error_description || JSON.stringify(data).slice(0, 300)
+      const isRetryable = response.status >= 500 || response.status === 429 || data?.code === 'TIMEOUT'
+      return {
+        success: false,
+        status: isRetryable ? 'processing' : 'failed',
+        // 429/5xx: the request may have been processed. Nothing to retry
+        // blindly — the caller reconciles.
+        ambiguous: isRetryable,
+        providerPayoutId,
+        failureReason: livePayError || `LivePay rejected the payout (HTTP ${response.status})`,
+      }
+    } catch (error: any) {
+      if (error instanceof LivePayProxyConnectError) {
+        console.error(
+          `[LivePay] send-money BLOCKED before LivePay by static IP proxy ref=${safeReference} ` +
+            `source=${error.proxySource} host=${error.proxyHost} connectStatus=${error.connectStatus} ` +
+            `status="${error.statusLine}"`
+        )
+        // LivePay never saw the request, so this is a definite failure — no
+        // money moved and retrying after the proxy is fixed is safe.
+        return {
+          success: false,
+          status: 'failed',
+          ambiguous: false,
+          failureReason: error.message,
+        }
+      }
+      const isTimeout =
+        error?.name === 'TimeoutError' ||
+        error?.name === 'AbortError' ||
+        String(error?.message).toLowerCase().includes('timeout')
+      console.error(
+        `[LivePay] send-money fetch failed ref=${safeReference} timeout=${isTimeout} error=${error?.message} ` +
+          `stack=${error?.stack?.slice(0, 300)}`
+      )
+      // A timeout or reset after the request was written may have been
+      // processed. Never let the caller treat that as "no money moved".
+      return {
+        success: false,
+        status: 'processing',
+        ambiguous: true,
+        failureReason: isTimeout
+          ? `LivePay timeout after 20s: ${error?.message}`
+          : `LivePay network error: ${error?.message}`,
+      }
+    }
+  }
+
+  /**
+   * Payout status.
+   *
+   * The same `/api/transaction-status` endpoint that resolves a collection
+   * resolves a disbursement, and it is keyed by the same `reference` we sent to
+   * `/send-money`. Reusing `checkPaymentStatus` keeps one parser for both — the
+   * only difference is intent, so the amount/currency gates are applied by the
+   * caller (`payout-security.ts`), never by parsing.
+   */
+  async checkPayoutStatus(
+    reference: string,
+    currency: string = 'UGX',
+    providerPayoutId?: string
+  ): Promise<PaymentStatusResponse> {
+    return this.checkPaymentStatus(reference, currency, providerPayoutId)
+  }
+
+  /**
+   * Read the live float in `this.accountNo`.
+   *
+   * `GET /api/check-balance?accountNumber=…&currency=…` answers
+   * `{ success, account_number, currency, balance, status }`. This is the
+   * authoritative number for "how much can actually be sent right now": the
+   * gateway's own ledger can disagree with the provider (fees, manual
+   * top-ups, transfers made in the LivePay dashboard), and a withdrawal that
+   * the ledger thinks is covered will fail if the provider account is empty.
+   *
+   * Never throws. A transport failure returns `success: false` with
+   * `balance: null`, because a monitoring page that throws is less useful than
+   * one that says "could not read the balance".
+   */
+  async checkBalance(currency: string = 'UGX'): Promise<ProviderBalanceResponse> {
+    try {
+      const url = new URL(`${this.baseUrl}/api/check-balance`)
+      url.searchParams.append('accountNumber', this.accountNo)
+      url.searchParams.append('currency', currency)
+
+      const response = await livePayFetch(url.toString(), {
+        method: 'GET',
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': `Bearer ${this.apiKey}`,
+        },
+        signal: AbortSignal.timeout(10_000),
+      })
+
+      const text = await response.text()
+      let data: any = {}
+      try {
+        data = text ? JSON.parse(text) : {}
+      } catch {
+        return {
+          success: false,
+          currency,
+          balance: null,
+          failureReason: `LivePay returned a non-JSON balance response (HTTP ${response.status})`,
+        }
+      }
+
+      // Providers in this ecosystem are inconsistent about wrapping the body;
+      // accept both `{...}` and `{ data: {...} }`, exactly like send-money.
+      const body = data?.data && typeof data.data === 'object' ? data.data : data
+      const rawBalance = body?.balance ?? data?.balance
+      const balance =
+        rawBalance === null || rawBalance === undefined || rawBalance === ''
+          ? null
+          : Number(rawBalance)
+
+      const ok = response.ok && data?.success !== false && balance !== null && Number.isFinite(balance)
+      if (!ok) {
+        return {
+          success: false,
+          accountNumber: body?.account_number ?? this.accountNo,
+          currency: String(body?.currency ?? currency).toUpperCase(),
+          balance: balance !== null && Number.isFinite(balance) ? balance : null,
+          status: body?.status,
+          failureReason:
+            data?.error ||
+            data?.message ||
+            `LivePay could not report a balance (HTTP ${response.status})`,
+          raw: data,
+        }
+      }
+
+      return {
+        success: true,
+        accountNumber: String(body?.account_number ?? this.accountNo),
+        currency: String(body?.currency ?? currency).toUpperCase(),
+        balance,
+        status: body?.status,
+        raw: data,
+      }
+    } catch (error: any) {
+      const isTimeout = error?.name === 'TimeoutError' || error?.name === 'AbortError'
+      console.error(
+        `[LivePay] check-balance failed account=${this.accountNo.slice(0, 4)}**** ` +
+          `currency=${currency} timeout=${isTimeout} error=${error?.message}`
+      )
+      return {
+        success: false,
+        currency,
+        balance: null,
+        failureReason: isTimeout
+          ? 'LivePay did not answer the balance request in time'
+          : `Could not reach LivePay: ${error?.message || 'unknown error'}`,
+      }
+    }
+  }
+
   async checkPaymentStatus(reference: string, currency: string = 'UGX', providerPaymentId?: string): Promise<PaymentStatusResponse> {
     try {
       let safeReference = String(reference || '').trim().replace(/\s+/g, '-')
@@ -867,6 +1137,18 @@ export class LivePayProvider implements PaymentProvider {
         ? undefined
         : Number(rawCharge)
 
+    // Collections and disbursements share one callback endpoint and one payload
+    // shape. When LivePay names the direction we trust it; when it does not
+    // (older payloads, the simulator) the field stays absent and the inbound
+    // route resolves the reference against payments first, then payouts.
+    const directionRaw = String(tx?.type ?? payload?.type ?? tx?.transaction_type ?? '').trim().toLowerCase()
+    const direction: ParsedWebhook['direction'] =
+      directionRaw === 'disbursement' || directionRaw === 'payout' || directionRaw === 'send_money'
+        ? 'payout'
+        : directionRaw === 'collection' || directionRaw === 'collect'
+          ? 'collection'
+          : undefined
+
     return {
       reference: tx?.customer_reference || tx?.reference || payload?.customer_reference || payload?.reference,
       providerPaymentId:
@@ -877,6 +1159,7 @@ export class LivePayProvider implements PaymentProvider {
         payload?.transactionId ||
         payload?.provider_transaction_id,
       status,
+      ...(direction ? { direction } : {}),
       amount: typeof parsedAmount === 'number' && Number.isFinite(parsedAmount) ? parsedAmount : rawAmount,
       charge: typeof parsedCharge === 'number' && Number.isFinite(parsedCharge) ? parsedCharge : undefined,
       currency: tx?.currency || payload?.currency,

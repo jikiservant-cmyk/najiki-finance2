@@ -74,3 +74,6 @@ scripts/debug
 
 # Local database files (the app runs on Postgres/Supabase)
 /db/
+
+# local render scratch
+docs/previews/*.svg

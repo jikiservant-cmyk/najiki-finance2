@@ -431,6 +431,59 @@ export async function recordNotificationDelivered(
 }
 
 /**
+ * Record the outcome of a re-delivery against ONE notification row.
+ *
+ * The intent-wide recorders above only move rows out of `pending` /
+ * `failed_retrying`. A row that was handed to QStash is in `dispatched`, so
+ * settling it through them silently does nothing — the row stays `dispatched`
+ * forever and the sweep re-sends it on every tick, forever.
+ *
+ * This targets the row by id and accepts `dispatched` as a starting state, so
+ * the stale-dispatch sweep can close the loop it opened.
+ */
+export async function recordNotificationRowOutcome(
+  notificationId: string,
+  outcome: { delivered: true; statusCode: number; responseBody?: string | null }
+  | { delivered: false; reason: string; statusCode?: number; permanent?: boolean }
+): Promise<void> {
+  const row = await db.internalNotification.findUnique({
+    where: { id: notificationId },
+    select: { id: true, attemptCount: true, maxAttempts: true },
+  })
+  if (!row) return
+
+  if (outcome.delivered) {
+    await db.internalNotification.update({
+      where: { id: notificationId },
+      data: {
+        status: 'delivered',
+        lastAttemptAt: new Date(),
+        lastResponseStatus: outcome.statusCode,
+        lastResponseBody: outcome.responseBody ? outcome.responseBody.slice(0, 2000) : null,
+        nextRetryAt: null,
+      },
+    })
+    return
+  }
+
+  const nextAttempt = (row.attemptCount ?? 0) + 1
+  const maxAttempts = row.maxAttempts ?? MAX_ATTEMPTS
+  const exhausted = isExhausted(nextAttempt, maxAttempts, outcome.permanent === true)
+
+  await db.internalNotification.update({
+    where: { id: notificationId },
+    data: {
+      attemptCount: nextAttempt,
+      status: exhausted ? 'failed_exhausted' : 'failed_retrying',
+      lastAttemptAt: new Date(),
+      lastResponseBody: outcome.reason.slice(0, 2000),
+      ...(outcome.statusCode !== undefined ? { lastResponseStatus: outcome.statusCode } : {}),
+      nextRetryAt: exhausted ? null : computeNextRetryAt(nextAttempt),
+    },
+  })
+}
+
+/**
  * Mark in-flight notifications for a payment intent as handed to QStash.
  *
  * QStash retries on its own (and has its own failure handling), so our worker

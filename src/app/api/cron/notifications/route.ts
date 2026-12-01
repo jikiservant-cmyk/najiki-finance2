@@ -14,13 +14,51 @@
  */
 
 import { NextResponse } from 'next/server'
+import { db } from '@/lib/db'
 import { getPendingNotifications } from '@/lib/data'
 import { verifyCronRequest } from '@/lib/qstash-verify'
 import {
   deliverQueuedNotification,
   recordNotificationDelivered,
   recordNotificationFailure,
+  recordNotificationRowOutcome,
 } from '@/lib/payments'
+import {
+  deliverQueuedPayoutNotification,
+  recordPayoutNotificationDelivered,
+  recordPayoutNotificationFailure,
+  recordPayoutNotificationRowOutcome,
+} from '@/lib/payouts'
+import { selectStaleDispatches, DEFAULT_DISPATCH_STALE_MS } from '@/lib/notification-sweep'
+
+/**
+ * The shape a stale-dispatch row is handled as. Declared here because the
+ * checked-in Prisma client is only partially typed, so `findMany` results do not
+ * always infer; naming the fields keeps the sweep honest about what it touches.
+ *
+ * The parent id is generic on purpose: `internal_notifications` carries
+ * `paymentIntentId` and `payout_notifications` carries `payoutIntentId`, and
+ * declaring both on one interface made neither table's row assignable.
+ */
+interface StaleDispatchBase {
+  id: string
+  url: string
+  payload: string
+  applicationId: string
+  status: string
+  lastAttemptAt: Date | null
+  createdAt: Date
+  attemptCount: number
+  maxAttempts: number
+}
+
+interface StalePaymentDispatch extends StaleDispatchBase {
+  paymentIntentId: string
+}
+
+interface StalePayoutDispatch extends StaleDispatchBase {
+  payoutIntentId: string
+}
 
 // Allow more time on serverless platforms (Vercel caps at 60s on Hobby).
 export const maxDuration = 60
@@ -30,10 +68,76 @@ export const dynamic = 'force-dynamic'
 
 type ProcessedResult = {
   id: string
+  kind: 'payment' | 'payout'
+  /** Payment intent id or payout intent id, depending on `kind`. */
   paymentIntentId: string
   status: 'delivered' | 'retrying' | 'exhausted'
   httpStatus?: number
   error?: string
+}
+
+/**
+ * Payout notifications due for delivery.
+ *
+ * A payout's partner webhook lives in its own table (`payout_notifications`)
+ * with the same columns and the same retry policy, and this worker drains both
+ * so an operator has one place to look and one schedule to trust.
+ */
+async function getDuePayoutNotifications() {
+  return db.payoutNotification.findMany({
+    where: {
+      status: { in: ['pending', 'failed_retrying'] },
+      nextRetryAt: { lte: new Date() },
+    },
+    orderBy: { nextRetryAt: 'asc' },
+    take: 100,
+  })
+}
+
+/**
+ * Rows handed to QStash that never came back.
+ *
+ * `getPendingNotifications()` only selects `pending` / `failed_retrying`, so a
+ * row marked `dispatched` is invisible to the retry loop. If QStash then gives
+ * up, or the publish succeeded and its callback never landed, nothing ever
+ * revisits the row: the partner is never told. Three such rows sat on the live
+ * SACCO application for up to nineteen days.
+ *
+ * Only rows older than the QStash retry window are returned, so a delivery that
+ * is genuinely still in flight is never sent twice.
+ */
+async function getStaleDispatchedPaymentNotifications() {
+  const staleMs = Number(process.env.NOTIFICATION_DISPATCH_STALE_MS || DEFAULT_DISPATCH_STALE_MS)
+  const cutoff = new Date(Date.now() - staleMs)
+  const candidates = await db.internalNotification.findMany({
+    where: { status: 'dispatched', lastAttemptAt: { lte: cutoff } },
+    include: {
+      paymentIntent: { include: { application: true } },
+      application: true,
+    },
+    orderBy: { lastAttemptAt: 'asc' },
+    take: 25,
+  })
+  return selectStaleDispatches<StalePaymentDispatch>(
+    candidates as unknown as StalePaymentDispatch[],
+    new Date(),
+    staleMs
+  )
+}
+
+async function getStaleDispatchedPayoutNotifications() {
+  const staleMs = Number(process.env.NOTIFICATION_DISPATCH_STALE_MS || DEFAULT_DISPATCH_STALE_MS)
+  const cutoff = new Date(Date.now() - staleMs)
+  const candidates = await db.payoutNotification.findMany({
+    where: { status: 'dispatched', lastAttemptAt: { lte: cutoff } },
+    orderBy: { lastAttemptAt: 'asc' },
+    take: 25,
+  })
+  return selectStaleDispatches<StalePayoutDispatch>(
+    candidates as unknown as StalePayoutDispatch[],
+    new Date(),
+    staleMs
+  )
 }
 
 async function handleRetry(request: Request) {
@@ -79,6 +183,7 @@ async function handleRetry(request: Request) {
         delivered++
         results.push({
           id: row.id,
+          kind: 'payment',
           paymentIntentId: row.paymentIntentId,
           status: 'delivered',
           httpStatus: outcome.statusCode,
@@ -100,6 +205,7 @@ async function handleRetry(request: Request) {
 
       results.push({
         id: row.id,
+        kind: 'payment',
         paymentIntentId: row.paymentIntentId,
         status: exhausted ? 'exhausted' : 'retrying',
         httpStatus: outcome.statusCode,
@@ -107,10 +213,169 @@ async function handleRetry(request: Request) {
       })
     }
 
+    // ── Payout notifications ────────────────────────────────────────────────
+    // Same budget, same backoff, separate table. A withdrawal's completion
+    // webhook is at least as important as a deposit's: the partner has already
+    // had the money leave its wallet and needs to know it left.
+    let payoutDelivered = 0
+    if (Date.now() - startedAt < budgetMs) {
+      const duePayouts = await getDuePayoutNotifications()
+      for (const row of duePayouts) {
+        if (Date.now() - startedAt > budgetMs) break
+
+        const outcome = await deliverQueuedPayoutNotification({
+          id: row.id,
+          url: row.url,
+          payload: row.payload,
+          applicationId: row.applicationId,
+        })
+
+        if (outcome.success) {
+          await recordPayoutNotificationDelivered(
+            row.payoutIntentId,
+            outcome.statusCode ?? 200,
+            outcome.responseBody
+          )
+          payoutDelivered++
+          results.push({
+            id: row.id,
+            kind: 'payout',
+            paymentIntentId: row.payoutIntentId,
+            status: 'delivered',
+            httpStatus: outcome.statusCode,
+          })
+          continue
+        }
+
+        const isPermanent = typeof outcome.error === 'string' && outcome.error.includes('(permanent)')
+        await recordPayoutNotificationFailure(
+          row.payoutIntentId,
+          outcome.error || 'Unknown delivery error',
+          { permanent: isPermanent, statusCode: outcome.statusCode }
+        )
+
+        const attempt = (row.attemptCount ?? 0) + 1
+        const maxAttempts = row.maxAttempts ?? 5
+        results.push({
+          id: row.id,
+          kind: 'payout',
+          paymentIntentId: row.payoutIntentId,
+          status: isPermanent || attempt >= maxAttempts ? 'exhausted' : 'retrying',
+          httpStatus: outcome.statusCode,
+          error: outcome.error,
+        })
+      }
+    }
+
+    // ── Recover dispatches that went quiet ─────────────────────────────────
+    // Last, and only if there is budget left: the normal retry loop above gets
+    // priority. These rows were handed to QStash and never came back, which
+    // makes them invisible to every other query in the system — a partner who
+    // is still owed a webhook, sitting in a status nothing looks at.
+    let recoveredDispatches = 0
+
+    if (Date.now() - startedAt < budgetMs) {
+      const stalePayments = await getStaleDispatchedPaymentNotifications()
+
+      for (const row of stalePayments) {
+        if (Date.now() - startedAt > budgetMs) break
+
+        const outcome = await deliverQueuedNotification({
+          id: row.id,
+          url: row.url,
+          payload: row.payload,
+          applicationId: row.applicationId,
+        })
+
+        if (outcome.success) {
+          await recordNotificationRowOutcome(row.id, {
+            delivered: true,
+            statusCode: outcome.statusCode ?? 200,
+            responseBody: outcome.responseBody,
+          })
+          recoveredDispatches++
+          delivered++
+          results.push({
+            id: row.id,
+            kind: 'payment',
+            paymentIntentId: row.paymentIntentId,
+            status: 'delivered',
+            httpStatus: outcome.statusCode,
+          })
+          continue
+        }
+
+        const isPermanent = typeof outcome.error === 'string' && outcome.error.includes('(permanent)')
+        await recordNotificationRowOutcome(row.id, {
+          delivered: false,
+          reason: outcome.error || 'Unknown delivery error',
+          statusCode: outcome.statusCode,
+          permanent: isPermanent,
+        })
+        results.push({
+          id: row.id,
+          kind: 'payment',
+          paymentIntentId: row.paymentIntentId,
+          status: isPermanent ? 'exhausted' : 'retrying',
+          httpStatus: outcome.statusCode,
+          error: outcome.error,
+        })
+      }
+
+      const stalePayouts = await getStaleDispatchedPayoutNotifications()
+
+      for (const row of stalePayouts) {
+        if (Date.now() - startedAt > budgetMs) break
+
+        const outcome = await deliverQueuedPayoutNotification({
+          id: row.id,
+          url: row.url,
+          payload: row.payload,
+          applicationId: row.applicationId,
+        })
+
+        if (outcome.success) {
+          await recordPayoutNotificationRowOutcome(row.id, {
+            delivered: true,
+            statusCode: outcome.statusCode ?? 200,
+            responseBody: outcome.responseBody,
+          })
+          recoveredDispatches++
+          payoutDelivered++
+          results.push({
+            id: row.id,
+            kind: 'payout',
+            paymentIntentId: row.payoutIntentId,
+            status: 'delivered',
+            httpStatus: outcome.statusCode,
+          })
+          continue
+        }
+
+        const isPermanentPayout = typeof outcome.error === 'string' && outcome.error.includes('(permanent)')
+        await recordPayoutNotificationRowOutcome(row.id, {
+          delivered: false,
+          reason: outcome.error || 'Unknown delivery error',
+          statusCode: outcome.statusCode,
+          permanent: isPermanentPayout,
+        })
+        results.push({
+          id: row.id,
+          kind: 'payout',
+          paymentIntentId: row.payoutIntentId,
+          status: isPermanentPayout ? 'exhausted' : 'retrying',
+          httpStatus: outcome.statusCode,
+          error: outcome.error,
+        })
+      }
+    }
+
     return NextResponse.json({
       success: true,
       timestamp: new Date().toISOString(),
       dueCount: due.length,
+      recoveredDispatchCount: recoveredDispatches,
+      payoutDeliveredCount: payoutDelivered,
       processedCount: results.length,
       deliveredCount: delivered,
       skippedCount: skippedForTime,

@@ -47,8 +47,12 @@ interface DriftReport {
   ledgerBalanceMinor: string
   driftMinor: string
   entryCount: number
-  /** Sum of successful intents for this app/tenant/currency, in minor units. */
+  /** Sum of successful collections for this app/tenant/currency, in minor units. */
   intentMinor: string | null
+  /** Sum of successful withdrawals for this app/tenant/currency, in minor units. */
+  payoutMinor: string | null
+  /** Successful withdrawals whose destination shows no matching debit entry. */
+  payoutsWithoutDebit: number
   /** Suspicion that entries were written in the wrong unit (a clean 100x). */
   looksLikeUnitError: boolean
 }
@@ -103,10 +107,14 @@ async function main() {
     const bucket = totals.get(wallet.id) ?? { total: 0n, count: 0 }
     if (wallet.balanceMinor === bucket.total) continue
 
-    // Cross-check the entries against the payment intents that produced them.
-    // Only meaningful for credits; a debit would come from a payout, which this
-    // codebase does not yet write.
+    // Cross-check the entries against the intents that produced them — both
+    // halves now. Collections credit, withdrawals debit, so a wallet's expected
+    // balance is (collections − withdrawals), not collections alone. Without the
+    // second term a working payout system would report every active wallet as
+    // drifted by exactly the amount it had paid out.
     let intentMinor: bigint | null = null
+    let payoutMinor: bigint | null = null
+    let payoutsWithoutDebit = 0
     try {
       const intents = await prisma.paymentIntent.findMany({
         where: {
@@ -122,6 +130,38 @@ async function main() {
       // Applications may not be linked the way we expect; the drift above is
       // still the headline finding.
       intentMinor = null
+    }
+
+    try {
+      const payouts = await prisma.payoutIntent.findMany({
+        where: {
+          tenantId: wallet.tenantId,
+          currency: wallet.currency,
+          status: 'success',
+          application: { code: { equals: wallet.appCode, mode: 'insensitive' } },
+        },
+        select: { id: true, amount: true },
+      })
+      payoutMinor = payouts.reduce(
+        (sum: bigint, payout) => sum + toMinor(payout.amount, wallet.currency),
+        0n
+      )
+
+      // Every successful withdrawal must have exactly one `payout` debit entry.
+      // A success with no debit is money that left without the wallet noticing —
+      // the single most important thing this report can catch about payouts.
+      if (payouts.length > 0) {
+        const keys = payouts.map((payout) => `${payout.id}:payout_out`)
+        const debits = await prisma.ledgerEntry.findMany({
+          where: { idempotencyKey: { in: keys } },
+          select: { idempotencyKey: true },
+        })
+        payoutsWithoutDebit = payouts.length - debits.length
+      }
+    } catch {
+      // Older databases may not have the payout tables yet (the migration has
+      // not been applied). That is not drift; report it as unknown.
+      payoutMinor = null
     }
 
     const drift = wallet.balanceMinor - bucket.total
@@ -141,6 +181,8 @@ async function main() {
       driftMinor: drift.toString(),
       entryCount: bucket.count,
       intentMinor: intentMinor?.toString() ?? null,
+      payoutMinor: payoutMinor?.toString() ?? null,
+      payoutsWithoutDebit,
       looksLikeUnitError: scaledAgainstLedger,
     })
   }
@@ -173,9 +215,18 @@ async function main() {
             `    ledger total   : ${fmt(report.ledgerBalanceMinor)}\n` +
             `    drift          : ${fmt(report.driftMinor)} across ${report.entryCount} entries` +
             (report.intentMinor !== null
-              ? `\n    successful intents behind it: ${fmt(report.intentMinor)}`
+              ? `\n    successful collections: ${fmt(report.intentMinor)}` +
+                (report.payoutMinor !== null ? `  minus withdrawals: ${fmt(report.payoutMinor)}` : '')
               : '')
         )
+
+        if (report.payoutsWithoutDebit > 0) {
+          console.log(
+            `    🔴 ${report.payoutsWithoutDebit} successful withdrawal(s) have NO matching debit\n` +
+              '       entry. Money left the provider account without leaving this wallet.\n' +
+              '       Do not settle anything from this tenant until it is explained.'
+          )
+        }
 
         if (report.looksLikeUnitError) {
           console.log(

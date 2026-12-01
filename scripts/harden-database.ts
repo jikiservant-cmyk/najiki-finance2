@@ -37,6 +37,29 @@ const dryRun = process.argv.includes('--dry-run')
 /** Tables the Data API has no business touching at all. */
 const API_ROLES = ['anon', 'authenticated']
 
+/**
+ * Tables that must keep a column-limited grant for the browser-facing Data API.
+ *
+ * Every *other* public table is reached through Prisma as the table owner, so
+ * revoking `anon`/`authenticated` there costs nothing. `admin_profiles` is the
+ * exception: it is the one table where a browser session is meant to read its
+ * own row directly (`id = auth.uid()`), so revoking SELECT outright would break
+ * that path.
+ *
+ * The grant is deliberately narrow — SELECT on exactly these columns, not
+ * `ALL ON TABLE`. `role` is excluded so a signed-in user cannot read (or probe)
+ * their own privilege level, and there is no INSERT/UPDATE/DELETE grant, so RLS
+ * policies such as `admin_profiles_select_own` cannot be exploited to write.
+ *
+ * Before this list existed the script revoked *every* privilege on *every*
+ * table, which silently removed the dashboard's own read access. Naming the
+ * exception here means a re-run reproduces the intended end state instead of
+ * depending on someone remembering not to run it.
+ */
+const COLUMN_GRANTS: Array<{ table: string; columns: string[] }> = [
+  { table: 'admin_profiles', columns: ['id', 'tenant_id', 'created_at', 'updated_at'] },
+]
+
 async function listPublicTables(): Promise<string[]> {
   const rows = (await prisma.$queryRawUnsafe(
     `SELECT tablename FROM pg_tables WHERE schemaname = 'public' ORDER BY tablename`
@@ -88,6 +111,31 @@ async function revokeApiRoles(table: string): Promise<void> {
       console.warn(`  ! could not revoke ${role} on ${table}: ${(error as Error).message}`)
     }
   }
+}
+
+/**
+ * Re-apply the deliberate column-limited grants from `COLUMN_GRANTS`.
+ *
+ * Runs after the blanket revoke so the end state is always the same no matter
+ * how many times this script is executed. Revoking first and granting back a
+ * narrow slice is the whole point: it means the allowlist is the source of
+ * truth, not whatever privilege happened to exist before.
+ */
+async function restoreColumnGrants(table: string): Promise<void> {
+  const spec = COLUMN_GRANTS.find((entry) => entry.table === table)
+  if (!spec) return
+
+  const columns = spec.columns.map((column) => `"${column}"`).join(', ')
+  for (const role of API_ROLES) {
+    try {
+      await prisma.$executeRawUnsafe(
+        `GRANT SELECT (${columns}) ON TABLE public."${table}" TO ${role}`
+      )
+    } catch (error) {
+      console.warn(`  ! could not grant column SELECT on ${table} to ${role}: ${(error as Error).message}`)
+    }
+  }
+  console.log(`  ✔ column-limited SELECT on ${table} → ${API_ROLES.join(', ')} (${spec.columns.join(', ')})`)
 }
 
 /**
@@ -148,6 +196,7 @@ async function main() {
         console.log(`  ✔ RLS enabled on ${table}`)
       }
       await revokeApiRoles(table)
+      await restoreColumnGrants(table)
     }
     console.log('\nPrivileges revoked from anon/authenticated on every public table.')
     console.log('NOTE: the app is unaffected — Prisma connects as the table owner, which')

@@ -1,4 +1,37 @@
+/**
+ * LivePay connectivity probe — the "does a PIN actually fire?" check.
+ *
+ * WHY THIS IS DANGEROUS, AND WHAT CHANGED
+ * ---------------------------------------
+ * This route is the single most dangerous one in the codebase that is not
+ * already behind money guards, because a successful call **sends a real
+ * mobile-money collect request**: the destination phone gets a USSD PIN prompt
+ * for a real amount. Three properties made that worse than it needed to be:
+ *
+ *   • it accepted an API key in the **query string** (`?apiKey=…`), which is
+ *     written to access logs, proxy logs, browser history and any `Referer`
+ *     header — a partner key handed over that way should be treated as leaked;
+ *   • it accepted **any application's** API key, so a partner could invoke it;
+ *   • on error it returned `error.stack` to the caller.
+ *
+ * Now:
+ *
+ *   1. **Super-admin session only.** No API-key path at all, so a partner can
+ *      never trigger a PIN prompt and a key in a URL cannot authenticate.
+ *   2. **Credentials are read from headers only**, never the query string.
+ *   3. **Error responses carry no stack.** They carry a correlation id, and the
+ *      full detail goes to the server log where it belongs.
+ *   4. **Sending is opt-in.** `?send=true` is required to actually call
+ *      collect-money. Without it the route resolves provider + credentials and
+ *      reports what it *would* do, so the common question — "is this account
+ *      wired correctly?" — is answered without charging anyone. A typo or a
+ *      link-preview crawler can no longer fire a charge.
+ *   5. **No PIN, no charge, by default.** The dry run still validates the
+ *      account/key pair through the provider's own balance read when available.
+ */
+
 import { NextResponse } from 'next/server'
+import { randomUUID } from 'crypto'
 import { requireSuperAdmin } from '@/lib/auth'
 import { getPaymentProvider } from '@/lib/providers'
 import { resolveLivePayProxy } from '@/lib/providers/livepay'
@@ -11,30 +44,29 @@ export const dynamic = 'force-dynamic'
 export const maxDuration = 30
 
 // GET /api/debug/livepay-ping?tenantCode=abc-sacco&phone=0777123456&amount=5000
-// Super-admin only. Proves gateway → LivePay connectivity without creating a real PaymentIntent.
-// If this returns LivePay error, no PIN will ever fire for SACCO deposits.
+// Super-admin only. Proves gateway → LivePay connectivity.
+// Add `&send=true` to actually trigger the collect request (and a real PIN).
 export async function GET(request: Request) {
+  const correlationId = randomUUID()
+
   try {
-    // Auth: super_admin session OR valid SACCO API key (so you can test with
-    // the same key the SACCO uses without knowing dashboard login).
-    let authed = false
-    try { await requireSuperAdmin(); authed = true } catch {}
-    if (!authed) {
-      const key = request.headers.get('x-api-key') || request.headers.get('authorization')?.replace(/^bearer\s+/i, '').trim() || new URL(request.url).searchParams.get('apiKey')
-      if (key) {
-        const { findApplicationByApiKey } = await import('@/lib/application-auth')
-        const found = await findApplicationByApiKey(key)
-        if (found?.application) authed = true
-      }
+    // ── Auth: super-admin session ONLY ──────────────────────────────────────
+    // Deliberately no API-key path. A partner key can create and read its own
+    // resources; it must never be able to make a customer's phone ring.
+    try {
+      await requireSuperAdmin()
+    } catch {
+      return NextResponse.json({ error: 'Unauthorized — super-admin dashboard session required' }, { status: 401 })
     }
-    if (!authed) return NextResponse.json({ error: 'Unauthorized — login as super_admin in dashboard OR pass ?apiKey=YOUR_SACCO_KEY or Header x-api-key' }, { status: 401 })
 
     const url = new URL(request.url)
     const tenantCode = url.searchParams.get('tenantCode') || url.searchParams.get('tenant') || ''
     const phone = url.searchParams.get('phone') || '0777123456'
     const amount = Number(url.searchParams.get('amount') || '1000')
     const currency = (url.searchParams.get('currency') || 'UGX').toUpperCase()
-    const reference = `PING-${Date.now().toString().slice(-8)}-${Math.random().toString(36).slice(2,6).toUpperCase()}`
+    // Explicit opt-in. Without this the route is a read-only diagnostic.
+    const shouldSend = url.searchParams.get('send') === 'true'
+    const reference = `PING-${Date.now().toString().slice(-8)}-${Math.random().toString(36).slice(2, 6).toUpperCase()}`
 
     // Find application + tenant like payment handler does
     const app = await db.application.findFirst({ where: { code: 'sacco', isActive: true } })
@@ -48,7 +80,7 @@ export async function GET(request: Request) {
           error: tenantCode
             ? `Tenant "${tenantCode}" not found for sacco`
             : 'tenantCode required for multi-tenant sacco',
-          available: tenantLookup.tenants.map((t) => t.code),
+          available: tenantLookup.tenants.map((t: { code: string }) => t.code),
         },
         { status: tenantCode ? 404 : 400 }
       )
@@ -63,7 +95,7 @@ export async function GET(request: Request) {
     if (!resolved) {
       return NextResponse.json({
         error: `No LivePay credentials for tenant ${tenant.code}`,
-        hint: 'Configure in Setup → tenant_provider_configs or set LIVEPAY_API_KEY/ACCOUNT_NO in Netlify',
+        hint: 'Configure in Setup → tenant_provider_configs, or set LIVEPAY_API_KEY / LIVEPAY_ACCOUNT_NO in the environment',
         env: {
           hasApiKey: !!process.env.LIVEPAY_API_KEY,
           hasAccountNo: !!process.env.LIVEPAY_ACCOUNT_NO,
@@ -79,10 +111,48 @@ export async function GET(request: Request) {
     const creds = resolved.credentials
     const source = resolved.source
     const provider = getPaymentProvider('livepay', creds)
+    const proxyConfig = resolveLivePayProxy()
+    const maskedAccount = (creds?.accountNo || process.env.LIVEPAY_ACCOUNT_NO || '').slice(0, 4) + '****'
 
-    // Dry-run: we actually call LivePay collect-money — this WILL trigger PIN if phone is real
-    // Use small amount to avoid charging; LivePay will still validate account/phone
-    // If you don't want to charge test user, use phone that will decline PIN
+    // ── Dry run (default): prove the account/key pair without charging ─────
+    // A balance read exercises the same base URL, API key and account number as
+    // collect-money, so a wrong key or a blocked egress IP surfaces here — with
+    // no PIN prompt and no money involved.
+    if (!shouldSend) {
+      let balanceProbe: { ok: boolean; detail: string } = {
+        ok: false,
+        detail: 'Provider does not expose a balance read',
+      }
+
+      if (typeof (provider as any).checkBalance === 'function') {
+        try {
+          const balance = await (provider as any).checkBalance(currency)
+          balanceProbe = balance?.success
+            ? { ok: true, detail: `Account/key pair accepted — balance ${balance.balance} ${currency}` }
+            : { ok: false, detail: balance?.failureReason || 'Balance read failed' }
+        } catch (error: any) {
+          balanceProbe = { ok: false, detail: error?.message || 'Balance read threw' }
+        }
+      }
+
+      return NextResponse.json({
+        dryRun: true,
+        note: 'No collect request was sent and no PIN was fired. Add &send=true to charge the destination phone.',
+        tenant: tenant.code,
+        tenantId: tenant.id,
+        provider: livepayProvider.code,
+        credentialSource: source,
+        livepayAccount: maskedAccount,
+        livepayBaseUrl: creds?.baseUrl || process.env.LIVEPAY_BASE_URL || 'https://livepay.me',
+        staticEgressProxyConfigured: Boolean(proxyConfig.url),
+        staticEgressProxySource: proxyConfig.source,
+        nextAuthUrl: process.env.NEXTAUTH_URL || null,
+        hostedAt: request.headers.get('host'),
+        credentialCheck: balanceProbe,
+      })
+    }
+
+    // ── Live send (opt-in): this WILL fire a PIN on a real phone ───────────
     const result = await (provider as any).initiatePayment({
       amount,
       currency,
@@ -90,43 +160,48 @@ export async function GET(request: Request) {
       reference,
       description: `Ping test for ${tenant.code}`,
       metadata: { ping: true, tenantCode: tenant.code },
-      webhookUrl: `${(process.env.NEXTAUTH_URL || 'https://'+request.headers.get('host'))?.replace(/\/+$/,'')}/api/webhooks/livepay`,
+      webhookUrl: `${(process.env.NEXTAUTH_URL || 'https://' + request.headers.get('host'))?.replace(/\/+$/, '')}/api/webhooks/livepay`,
     })
 
     const ipBlockMatch = /IP\s+([\d.:a-fA-F]+)\s+not allowed/i.exec(result.failureReason || '')
-    const proxyConfig = resolveLivePayProxy()
     const staticProxyActive = Boolean(proxyConfig.url)
     const proxyTunnelFailed = classifyPaymentFailure(result.failureReason) === 'proxy_unavailable'
 
     return NextResponse.json({
+      dryRun: false,
       ok: result.success,
       tenant: tenant.code,
       tenantId: tenant.id,
       provider: livepayProvider.code,
       credentialSource: source,
-      livepayAccount: (creds?.accountNo || process.env.LIVEPAY_ACCOUNT_NO || '').slice(0,4) + '****',
+      livepayAccount: maskedAccount,
       livepayBaseUrl: creds?.baseUrl || process.env.LIVEPAY_BASE_URL || 'https://livepay.me',
       staticEgressProxyConfigured: staticProxyActive,
       staticEgressProxySource: proxyConfig.source,
       detectedOutboundIp: ipBlockMatch ? ipBlockMatch[1] : null,
       nextAuthUrl: process.env.NEXTAUTH_URL || null,
       hostedAt: request.headers.get('host'),
-      request: { amount, currency, phone: phone.slice(0,4)+'****'+phone.slice(-2), reference },
+      request: { amount, currency, phone: phone.slice(0, 4) + '****' + phone.slice(-2), reference },
       result,
       willPinFire: result.success && result.status === 'processing',
       hint: result.success
-        ? 'LivePay accepted → PIN should fire within 5s to phone. Check phone for USSD *165# prompt.'
+        ? 'LivePay accepted → PIN should fire within 5s to the phone. Check the phone for the USSD prompt.'
         : proxyTunnelFailed
           ? `Static IP proxy ${proxyConfig.source || 'LIVEPAY_PROXY_URL'} refused the tunnel BEFORE LivePay: ${result.failureReason} This is proxy-vendor billing/config — not LivePay and not these credentials. Top up the proxy vendor or fix the proxy URL, then re-run this ping.`
           : ipBlockMatch
-          ? staticProxyActive
-            ? `Static proxy outbound IP ${ipBlockMatch[1]} is not yet added to LivePay IP Whitelist for account ${(creds?.accountNo || process.env.LIVEPAY_ACCOUNT_NO || '').slice(0,4)}****. Add ${ipBlockMatch[1]} once in partners.livepay.me → Developer Portal → IP Whitelist!`
-            : `LivePay account ${(creds?.accountNo || process.env.LIVEPAY_ACCOUNT_NO || '').slice(0,4)}**** blocked dynamic serverless IP ${ipBlockMatch[1]}. Either delete ALL IP entries on that exact LivePay account (LivePay rejects 0.0.0.0/0 CIDR syntax) OR set LIVEPAY_PROXY_URL in Netlify env to a static outbound proxy IP and whitelist that one static IP in LivePay.`
-          : `LivePay rejected: ${result.failureReason} — fix that and PIN will fire. Common: Account number does not match API key owner, Reference already used, Amount must be at least X, Invalid phone.`,
+            ? staticProxyActive
+              ? `Static proxy outbound IP ${ipBlockMatch[1]} is not yet added to LivePay's IP whitelist for account ${maskedAccount}. Add ${ipBlockMatch[1]} once in partners.livepay.me → Developer Portal → IP Whitelist.`
+              : `LivePay account ${maskedAccount} blocked this deployment's serverless IP ${ipBlockMatch[1]}. Either clear the IP entries on that exact LivePay account, or set LIVEPAY_PROXY_URL to a static outbound proxy IP and whitelist that one IP in LivePay.`
+            : `LivePay rejected: ${result.failureReason} — fix that and the PIN will fire. Common causes: account number does not match the API key owner, reference already used, amount below the provider minimum, invalid phone.`,
     })
   } catch (error: any) {
-    console.error('[debug/livepay-ping] error', error)
-    if (error?.message === 'Unauthorized') return NextResponse.json({ error: 'Unauthorized — login as super_admin' }, { status: 401 })
-    return NextResponse.json({ error: error?.message || 'ping failed', stack: error?.stack?.slice(0,800) }, { status: 500 })
+    // Full detail goes to the log with a correlation id; the caller gets the id
+    // and nothing else. A stack trace in a response tells an attacker exactly
+    // which framework, version and code path they are probing.
+    console.error(`[debug/livepay-ping] error correlationId=${correlationId}`, error)
+    return NextResponse.json(
+      { error: 'Ping failed', correlationId, hint: 'Search the server log for this correlationId for the full error.' },
+      { status: 500 }
+    )
   }
 }

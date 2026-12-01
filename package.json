@@ -25,7 +25,8 @@
     "ledger:reconcile": "npx tsx scripts/reconcile-ledger.ts",
     "payments:repair": "npx tsx scripts/reconcile-payment.ts",
     "db:migrate-api-keys": "npx tsx scripts/migrate-api-keys.ts",
-    "data:retention": "npx tsx scripts/apply-retention.ts"
+    "data:retention": "npx tsx scripts/apply-retention.ts",
+    "ledger:backfill": "npx tsx scripts/backfill-ledger.ts"
   },
   "dependencies": {
     "@hookform/resolvers": "^5.1.1",
@@ -88,7 +89,7 @@
     "tailwind-merge": "^3.3.1",
     "tailwindcss-animate": "^1.0.7",
     "vaul": "^1.1.2",
-    "zod": "^4.0.2",
+    "zod": "^4.6.7",
     "zustand": "^5.0.6"
   },
   "devDependencies": {

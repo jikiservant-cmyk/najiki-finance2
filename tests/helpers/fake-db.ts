@@ -45,6 +45,11 @@ const TABLE_NAMES = [
   'adminUser',
   'tenantProviderConfig',
   'smsMessage',
+  // Disbursements. Same semantics as the collection tables — the payout tests
+  // drive the real `payouts.ts` through this stand-in.
+  'payoutIntent',
+  'payoutTransaction',
+  'payoutNotification',
 ] as const
 
 /**
@@ -207,6 +212,10 @@ export function createFakeDb(seed: FakeDbSeed = {}): FakeDb {
     for (const [key, value] of Object.entries(data)) {
       if (value && typeof value === 'object' && !(value instanceof Date) && 'increment' in value) {
         row[key] = (row[key] ?? 0) + (value as any).increment
+      } else if (value && typeof value === 'object' && !(value instanceof Date) && 'decrement' in value) {
+        // Withdrawals decrement the wallet balance. BigInt stays BigInt, which
+        // is what makes the overdraft assertions meaningful.
+        row[key] = (row[key] ?? 0) - (value as any).decrement
       } else {
         row[key] = clone(value)
       }
