@@ -22,6 +22,16 @@ interface SeriesPoint {
   cumulativeNet: number
 }
 
+interface CandlePoint {
+  date: string
+  open: number
+  high: number
+  low: number
+  close: number
+  volume: number
+  eventCount: number
+}
+
 interface TenantFunding {
   tenantCode: string | null
   tenantName: string | null
@@ -77,6 +87,7 @@ interface FinanceData {
     inFlightAmount: number
   }
   series: SeriesPoint[]
+  candles?: CandlePoint[]
   failureBreakdown: Array<{ reason: string; count: number }>
   tenants: TenantFunding[]
   unbackedPayoutCount: number
@@ -108,7 +119,7 @@ const dayLabel = (iso: string) => {
 // money came in that day and a red one means it went out. Drawn as plain SVG
 // rather than a charting library so the wick/body geometry is exact and the
 // component stays dependency-free.
-function CandleChart({ series }: { series: SeriesPoint[] }) {
+function CandleChart({ candles }: { candles: CandlePoint[] }) {
   const [hover, setHover] = useState<number | null>(null)
 
   const width = 1000
@@ -117,13 +128,23 @@ function CandleChart({ series }: { series: SeriesPoint[] }) {
   const innerW = width - padding.left - padding.right
   const innerH = height - padding.top - padding.bottom
 
-  const max = Math.max(1, ...series.map((p) => Math.max(p.inflow, p.outflow)))
-  const slot = series.length > 0 ? innerW / series.length : innerW
-  const bodyW = Math.max(1.5, Math.min(14, slot * 0.55))
+  // The window's true extent, including zero whenever the position went
+  // negative — otherwise a trough below the axis would be clipped away.
+  let lo = 0
+  let hi = 0
+  for (const candle of candles) {
+    if (candle.low < lo) lo = candle.low
+    if (candle.high > hi) hi = candle.high
+  }
+  const span = hi - lo || 1
 
-  const y = (value: number) => padding.top + innerH - (Math.max(0, value) / max) * innerH
+  const slot = candles.length > 0 ? innerW / candles.length : innerW
+  const bodyW = Math.max(1.5, Math.min(14, slot * 0.6))
 
-  const active = hover !== null ? series[hover] : null
+  // Position is the "price": higher is better, so it maps up the canvas.
+  const y = (value: number) => padding.top + innerH - ((value - lo) / span) * innerH
+  const active = hover !== null ? candles[hover] : null
+  const zeroY = y(0)
 
   return (
     <div className="relative">
@@ -132,7 +153,7 @@ function CandleChart({ series }: { series: SeriesPoint[] }) {
         className="w-full h-[260px]"
         preserveAspectRatio="none"
         role="img"
-        aria-label="Daily inflow and outflow candles"
+        aria-label="Candlestick chart of the net money position"
         onMouseLeave={() => setHover(null)}
       >
         {/* Gridlines, trading-terminal style */}
@@ -148,44 +169,54 @@ function CandleChart({ series }: { series: SeriesPoint[] }) {
             className="text-foreground/10"
           />
         ))}
-        {/* Zero line separates the inflow band from the outflow band */}
+
+        {/* The zero line: where the position sat before the window began */}
         <line
           x1={padding.left}
           x2={width - padding.right}
-          y1={y(0)}
-          y2={y(0)}
+          y1={zeroY}
+          y2={zeroY}
           stroke="currentColor"
           strokeWidth={1}
+          strokeDasharray="4 4"
           className="text-foreground/25"
         />
 
-        {series.map((point, index) => {
+        {candles.map((candle, index) => {
           const cx = padding.left + slot * index + slot / 2
-          const yIn = y(point.inflow)
-          const yOut = y(point.outflow)
-          const top = Math.min(yIn, yOut)
-          const bodyH = Math.max(1.5, Math.abs(yIn - yOut))
-          const inflowWins = point.inflow >= point.outflow
+          const yHigh = y(candle.high)
+          const yLow = y(candle.low)
+          const yOpen = y(candle.open)
+          const yClose = y(candle.close)
+
+          // A candle is green when the position closed above where it opened.
+          const rising = candle.close >= candle.open
+          const colour = rising ? 'oklch(0.72 0.19 155)' : 'oklch(0.65 0.21 25)'
+          const bodyTop = Math.min(yOpen, yClose)
+          // Flat days still need a visible tick, not nothing.
+          const bodyH = Math.max(1, Math.abs(yClose - yOpen))
           const isHover = hover === index
+
           return (
-            <g key={point.date}>
-              {/* wick to the larger of the two */}
+            <g key={candle.date}>
+              {/* Wick: the full high→low range the position travelled */}
               <line
                 x1={cx}
                 x2={cx}
-                y1={top}
-                y2={padding.top + innerH}
-                stroke={inflowWins ? 'oklch(0.72 0.19 155)' : 'oklch(0.65 0.21 25)'}
+                y1={yHigh}
+                y2={yLow}
+                stroke={colour}
                 strokeWidth={0.75}
-                opacity={isHover ? 0.9 : 0.35}
+                opacity={isHover ? 0.95 : 0.5}
               />
+              {/* Body: open→close */}
               <rect
                 x={cx - bodyW / 2}
-                y={top}
+                y={bodyTop}
                 width={bodyW}
                 height={bodyH}
-                fill={inflowWins ? 'oklch(0.72 0.19 155)' : 'oklch(0.65 0.21 25)'}
-                opacity={isHover ? 1 : 0.75}
+                fill={colour}
+                opacity={isHover ? 1 : candle.eventCount === 0 ? 0.25 : 0.8}
                 className="transition-opacity"
               />
               {/* Hit area for hover, wider than the body */}
@@ -203,13 +234,15 @@ function CandleChart({ series }: { series: SeriesPoint[] }) {
       </svg>
 
       <div className="flex justify-between text-[10px] font-mono text-foreground/30 px-1">
-        <span>{series.length > 0 ? dayLabel(series[0].date) : ''}</span>
+        <span>{candles.length > 0 ? dayLabel(candles[0].date) : ''}</span>
         <span>
           {active
-            ? `${dayLabel(active.date)} · in ${compact(active.inflow)} · out ${compact(active.outflow)} · net ${compact(active.net)}`
-            : `peak ${compact(max)}`}
+            ? active.eventCount === 0
+              ? `${dayLabel(active.date)} · no movement · position ${compact(active.close)}`
+              : `${dayLabel(active.date)} · o ${compact(active.open)} · h ${compact(active.high)} · l ${compact(active.low)} · c ${compact(active.close)}`
+            : `range ${compact(lo)} → ${compact(hi)}`}
         </span>
-        <span>{series.length > 0 ? dayLabel(series[series.length - 1].date) : ''}</span>
+        <span>{candles.length > 0 ? dayLabel(candles[candles.length - 1].date) : ''}</span>
       </div>
     </div>
   )
@@ -387,6 +420,22 @@ export default function FinancePage() {
    * When no rate is active this is the original array by reference — no copy,
    * no rounding, nothing to drift from the server's numbers.
    */
+  // Candles scale by the same display rate as everything else. The four
+  // numbers scale together, so the candle keeps its shape and only its label
+  // changes — which is the point of a display-only conversion.
+  const candlePoints = useMemo<CandlePoint[]>(() => {
+    const source = data?.candles ?? []
+    if (!activeRate) return source
+    return source.map((candle) => ({
+      ...candle,
+      open: candle.open * activeRate.rate,
+      high: candle.high * activeRate.rate,
+      low: candle.low * activeRate.rate,
+      close: candle.close * activeRate.rate,
+      volume: candle.volume * activeRate.rate,
+    }))
+  }, [data?.candles, activeRate])
+
   const displaySeries = useMemo<SeriesPoint[]>(() => {
     if (!activeRate) return series
     return series.map((point) => ({
@@ -612,25 +661,25 @@ export default function FinancePage() {
             <div className="border border-foreground/10 bg-card/60 p-5">
               <div className="flex items-center justify-between mb-2">
                 <h2 className="text-xs font-mono uppercase tracking-widest text-foreground/40">
-                  Daily flow · candles
+                  Position · candlesticks
                 </h2>
                 <div className="flex items-center gap-3 text-[10px] font-mono">
                   <span className="flex items-center gap-1 text-emerald-400/70">
-                    <span className="w-2 h-2 bg-emerald-400/70 inline-block" /> inflow
+                    <span className="w-2 h-2 bg-emerald-400/70 inline-block" /> closed up
                   </span>
                   <span className="flex items-center gap-1 text-red-400/70">
-                    <span className="w-2 h-2 bg-red-400/70 inline-block" /> outflow
+                    <span className="w-2 h-2 bg-red-400/70 inline-block" /> closed down
                   </span>
                 </div>
               </div>
               {loading ? (
                 <p className="text-sm text-foreground/40 font-mono h-[260px] flex items-center">loading…</p>
-              ) : series.length === 0 ? (
+              ) : candlePoints.length === 0 ? (
                 <p className="text-sm text-foreground/40 font-mono h-[260px] flex items-center">
                   No movement in this window.
                 </p>
               ) : (
-                <CandleChart series={displaySeries} />
+                <CandleChart candles={candlePoints} />
               )}
             </div>
 

@@ -33,6 +33,7 @@ import { fromMinorUnits, pickPrimaryCurrency } from '@/lib/money'
 import { fundingStatusFromMetadata, isTerminalPayoutStatus } from '@/lib/payout-policy'
 import { reconcileProcessingPayouts } from '@/lib/payouts'
 import { safeJsonObject } from '@/lib/json'
+import { buildCandles } from '@/lib/ohlc'
 import { cleanApiKeyValue, cleanCredentialValue } from '@/lib/tenant-credentials'
 import {
   buildRateLookup,
@@ -258,6 +259,16 @@ export async function GET(request: Request) {
     // ── Chart ───────────────────────────────────────────────────────────────
     const series = buildSeries(days, now, inCurrency(paymentRows), inCurrency(payoutRows))
 
+    // ── Candlesticks ────────────────────────────────────────────────────────
+    // The position moves with every transaction, so each day has a genuine
+    // open/high/low/close. Built from the same rows as `series`, so the candle
+    // chart and the area chart cannot disagree about the same 90 days.
+    const candleEvents = [
+      ...inCurrency(paymentRows).map((row) => ({ at: row.createdAt, delta: Math.abs(Number(row.amount) || 0) })),
+      ...inCurrency(payoutRows).map((row) => ({ at: row.createdAt, delta: -Math.abs(Number(row.amount) || 0) })),
+    ]
+    const candles = buildCandles(days, now, candleEvents)
+
     // ── Failure breakdown, so a spike has a cause next to it ────────────────
     const failureReasons = new Map<string, number>()
     for (const row of failedInCurrency) {
@@ -387,6 +398,7 @@ export async function GET(request: Request) {
         inFlightAmount: pendingPayouts.reduce((sum, row) => sum + Number(row.amount || 0), 0),
       },
       series,
+      candles,
       failureBreakdown,
       tenants: tenantsWithOwnCredentials.sort((a, b) => b.ledgerBalance - a.ledgerBalance),
       // Surfaces a withdrawal that was paid from a wallet with no recorded
