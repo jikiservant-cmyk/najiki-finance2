@@ -103,6 +103,7 @@ async function main() {
       id: true,
       reference: true,
       tenantId: true,
+      status: true,
       amount: true,
       currency: true,
       completedAt: true,
