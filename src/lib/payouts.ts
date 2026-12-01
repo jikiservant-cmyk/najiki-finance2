@@ -343,6 +343,18 @@ export async function processPayout(data: {
     if (!resolved) {
       throw new Error(`TENANT_CREDENTIALS_UNAVAILABLE: ${payout.tenant?.code ?? payout.tenantId}`)
     }
+    // Same rule as the create handler, enforced here as the last line of
+    // defence so no caller (a future route, a script, a retry path) can send a
+    // tenant's money out of the platform account. `credentials === undefined`
+    // means "use the platform env account", which for a tenant payout is
+    // exactly what must never happen.
+    const tenantOwned = resolved.source === 'tenant'
+    if (!tenantOwned) {
+      throw new Error(
+        `TENANT_CREDENTIALS_NOT_OWNED: tenant="${payout.tenant?.code ?? payout.tenantId}" ` +
+          `source=${resolved.source} — refusing to pay out of the platform account`
+      )
+    }
     customCredentials = resolved.credentials
   }
 

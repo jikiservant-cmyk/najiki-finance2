@@ -176,6 +176,16 @@ ALTER TABLE "ledger_entries"
     FOREIGN KEY ("payout_intent_id") REFERENCES "payout_intents"("id")
     ON DELETE SET NULL ON UPDATE CASCADE;
 
+-- `ledger_entries.wallet_id` had NO foreign key on the live database (the
+-- schema was pushed rather than migrated, so every relation was advisory). A
+-- ledger entry that points at a wallet which does not exist is an
+-- un-reconcilable row, so the reference is made real here. The money value never
+-- dangles; only the pointer did.
+ALTER TABLE "ledger_entries"
+    ADD CONSTRAINT "ledger_entries_wallet_id_fkey"
+    FOREIGN KEY ("wallet_id") REFERENCES "wallet_accounts"("id")
+    ON DELETE RESTRICT ON UPDATE CASCADE;
+
 -- ── 4. Harden the new public tables ─────────────────────────────────────────
 -- These hold customer phone numbers and money movements, and they are created
 -- in the `public` schema — which Supabase exposes through the browser Data API.

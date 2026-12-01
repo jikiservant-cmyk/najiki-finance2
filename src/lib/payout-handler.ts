@@ -258,6 +258,36 @@ export async function handleCreatePayout(request: Request) {
       )
     }
 
+    // ── NEVER pay a tenant's money out of the PLATFORM account ───────────────
+    // `resolveTenantOrPlatformCredentials` falls back to the platform LivePay
+    // env credentials in memory when a tenant has none — which is a deliberate
+    // convenience for *collections* (a deposit credited to the right wallet is
+    // harmless, and money only ever flows in). It is never correct for a
+    // payout: the tenant's own account is the source of funds, so a fallback
+    // here would send a SACCO's withdrawal out of the platform's float and
+    // silently turn the platform into the SACCO's lender. For an application
+    // that requires tenant credentials (`sacco`), a platform-sourced payout is
+    // refused before the debit, exactly like a missing credential set.
+    const tenantOwnsCredentials = credentials.source === 'tenant'
+    if (!tenantOwnsCredentials && appRequiresTenantCredentials(application.code)) {
+      console.error(
+        `[payouts] REFUSED platform-credential payout for tenant="${tenant.code}" app="${application.code}" ` +
+          `credentialSource=${credentials.source} — tenant money must leave the tenant's own provider account`
+      )
+      return NextResponse.json(
+        {
+          error:
+            `Tenant "${tenant.code}" has no disbursement credentials of its own. ` +
+            `This application pays out only from the tenant's own ${providerDisplayName(provider.code)} account — ` +
+            'the platform account is never used for a tenant withdrawal. Configure per-tenant credentials in Setup.',
+          code: 'PAYOUT_TENANT_CREDENTIALS_REQUIRED',
+          credentialSource: credentials.source,
+          availableProviders: getPayoutProviders(),
+        },
+        { status: 409 }
+      )
+    }
+
     // ── Amount bounds (before the debit, so the response names the right bound)
     const amountMinor = toMinorUnits(validatedBody.amount, validatedBody.currency)
     const preflight = decidePayoutBalance({

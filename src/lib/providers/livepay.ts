@@ -4,6 +4,7 @@ import {
   InitiatePaymentParams,
   InitiatePaymentResponse,
   PaymentStatusResponse,
+  ProviderBalanceResponse,
   ParsedWebhook,
   SendPayoutParams,
   SendPayoutResponse,
@@ -690,6 +691,98 @@ export class LivePayProvider implements PaymentProvider {
     providerPayoutId?: string
   ): Promise<PaymentStatusResponse> {
     return this.checkPaymentStatus(reference, currency, providerPayoutId)
+  }
+
+  /**
+   * Read the live float in `this.accountNo`.
+   *
+   * `GET /api/check-balance?accountNumber=…&currency=…` answers
+   * `{ success, account_number, currency, balance, status }`. This is the
+   * authoritative number for "how much can actually be sent right now": the
+   * gateway's own ledger can disagree with the provider (fees, manual
+   * top-ups, transfers made in the LivePay dashboard), and a withdrawal that
+   * the ledger thinks is covered will fail if the provider account is empty.
+   *
+   * Never throws. A transport failure returns `success: false` with
+   * `balance: null`, because a monitoring page that throws is less useful than
+   * one that says "could not read the balance".
+   */
+  async checkBalance(currency: string = 'UGX'): Promise<ProviderBalanceResponse> {
+    try {
+      const url = new URL(`${this.baseUrl}/api/check-balance`)
+      url.searchParams.append('accountNumber', this.accountNo)
+      url.searchParams.append('currency', currency)
+
+      const response = await livePayFetch(url.toString(), {
+        method: 'GET',
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': `Bearer ${this.apiKey}`,
+        },
+        signal: AbortSignal.timeout(10_000),
+      })
+
+      const text = await response.text()
+      let data: any = {}
+      try {
+        data = text ? JSON.parse(text) : {}
+      } catch {
+        return {
+          success: false,
+          currency,
+          balance: null,
+          failureReason: `LivePay returned a non-JSON balance response (HTTP ${response.status})`,
+        }
+      }
+
+      // Providers in this ecosystem are inconsistent about wrapping the body;
+      // accept both `{...}` and `{ data: {...} }`, exactly like send-money.
+      const body = data?.data && typeof data.data === 'object' ? data.data : data
+      const rawBalance = body?.balance ?? data?.balance
+      const balance =
+        rawBalance === null || rawBalance === undefined || rawBalance === ''
+          ? null
+          : Number(rawBalance)
+
+      const ok = response.ok && data?.success !== false && balance !== null && Number.isFinite(balance)
+      if (!ok) {
+        return {
+          success: false,
+          accountNumber: body?.account_number ?? this.accountNo,
+          currency: String(body?.currency ?? currency).toUpperCase(),
+          balance: balance !== null && Number.isFinite(balance) ? balance : null,
+          status: body?.status,
+          failureReason:
+            data?.error ||
+            data?.message ||
+            `LivePay could not report a balance (HTTP ${response.status})`,
+          raw: data,
+        }
+      }
+
+      return {
+        success: true,
+        accountNumber: String(body?.account_number ?? this.accountNo),
+        currency: String(body?.currency ?? currency).toUpperCase(),
+        balance,
+        status: body?.status,
+        raw: data,
+      }
+    } catch (error: any) {
+      const isTimeout = error?.name === 'TimeoutError' || error?.name === 'AbortError'
+      console.error(
+        `[LivePay] check-balance failed account=${this.accountNo.slice(0, 4)}**** ` +
+          `currency=${currency} timeout=${isTimeout} error=${error?.message}`
+      )
+      return {
+        success: false,
+        currency,
+        balance: null,
+        failureReason: isTimeout
+          ? 'LivePay did not answer the balance request in time'
+          : `Could not reach LivePay: ${error?.message || 'unknown error'}`,
+      }
+    }
   }
 
   async checkPaymentStatus(reference: string, currency: string = 'UGX', providerPaymentId?: string): Promise<PaymentStatusResponse> {

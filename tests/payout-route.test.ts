@@ -80,7 +80,11 @@ type SendOutcome =
 
 function loadHandler(
   seed: Record<string, Row[]> = {},
-  options: { sendOutcome?: SendOutcome } = {}
+  options: {
+    sendOutcome?: SendOutcome
+    /** What `resolveTenantOrPlatformCredentials` reports for this tenant. */
+    credentialSource?: 'tenant' | 'platform' | 'platform-env'
+  } = {}
 ) {
   const db = createFakeDb({
     application: [APPLICATION],
@@ -109,7 +113,10 @@ function loadHandler(
       fallbackSigningSecretsFromRow: () => [],
     },
     [srcPath('lib/tenant-credentials.ts')]: {
-      resolveTenantOrPlatformCredentials: async () => ({ source: 'tenant', credentials: {} }),
+      resolveTenantOrPlatformCredentials: async () => ({
+        source: options.credentialSource ?? 'tenant',
+        credentials: {},
+      }),
     },
     [srcPath('lib/rate-limit.ts')]: {
       checkRateLimit: async () => ({ ok: true }),
@@ -609,4 +616,50 @@ test('preflight: the status path advertises DELETE, so a browser can cancel', as
   assert.ok(allowed.includes('GET'), 'status polling must be allowed')
   assert.ok(allowed.includes('DELETE'), 'cancel must be allowed')
   assert.ok(!allowed.includes('POST'), 'a collection method has no meaning at this path')
+})
+
+// ── Tenant money never leaves the platform account ──────────────────────────
+//
+// `resolveTenantOrPlatformCredentials` falls back to the platform LivePay env
+// credentials when a tenant has none. That is a safe convenience for a
+// *collection* (money only flows in, to a wallet identified by tenantCode) and
+// never safe for a *payout*: the tenant's own account is the source of funds,
+// so paying out of the platform account would quietly make the platform the
+// tenant's lender.
+
+test('isolation: a SACCO with no credentials of its own cannot withdraw from the platform account', async () => {
+  const { handler, db, calls } = loadHandler({}, { credentialSource: 'platform' })
+
+  const res = await handler.handleCreatePayout(payoutRequest(validBody))
+  const json = await res.json()
+
+  assert.equal(res.status, 409)
+  assert.equal(json.code, 'PAYOUT_TENANT_CREDENTIALS_REQUIRED')
+  assert.equal(json.credentialSource, 'platform')
+
+  // The refusal must happen BEFORE the debit and BEFORE the provider call.
+  assert.equal(calls.sends, 0, 'no money may be sent from the platform account')
+  assert.equal(db.rows.payoutIntent.length, 0, 'no payout row may be created')
+  assert.equal(db.rows.walletAccount[0].balanceMinor, 100000n, 'the wallet must not move')
+  assert.equal(db.rows.ledgerEntry.length, 1, 'only the seeded collection entry exists')
+})
+
+test('isolation: platform-env credentials are refused for a SACCO payout too', async () => {
+  const { handler, db, calls } = loadHandler({}, { credentialSource: 'platform-env' })
+
+  const res = await handler.handleCreatePayout(payoutRequest(validBody))
+
+  assert.equal(res.status, 409)
+  assert.equal(calls.sends, 0)
+  assert.equal(db.rows.walletAccount[0].balanceMinor, 100000n)
+})
+
+test('isolation: a tenant with its OWN credentials still pays out normally', async () => {
+  const { handler, db, calls } = loadHandler({}, { credentialSource: 'tenant' })
+
+  const res = await handler.handleCreatePayout(payoutRequest(validBody))
+
+  assert.equal(res.status, 200)
+  assert.equal(calls.sends, 1, 'a tenant-funded payout is allowed')
+  assert.equal(db.rows.walletAccount[0].balanceMinor, 80000n)
 })

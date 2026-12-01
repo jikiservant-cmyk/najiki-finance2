@@ -13,6 +13,7 @@ const navItems = [
   { href: '/messaging', label: 'Messaging' },
   { href: '/transactions', label: 'Transactions' },
   { href: '/payouts', label: 'Withdrawals' },
+  { href: '/finance', label: 'Finance' },
   { href: '/planner', label: 'Planner' },
   { href: '/webhooks', label: 'Webhooks' },
   { href: '/setup', label: 'Setup' },

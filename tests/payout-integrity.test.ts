@@ -146,7 +146,9 @@ function loadPayouts(
     [srcPath('lib/db.ts')]: { db: hookedDb },
     '@/lib/db': { db: hookedDb },
     [srcPath('lib/tenant-credentials.ts')]: {
-      resolveTenantOrPlatformCredentials: async () => ({ credentials: {} }),
+      // `source: 'tenant'` matters: a payout must be paid out of the tenant's
+      // OWN provider account, never the platform's (see `processPayout`).
+      resolveTenantOrPlatformCredentials: async () => ({ source: 'tenant', credentials: {} }),
     },
     [srcPath('lib/providers/index.ts')]: {
       getPaymentProvider: () => ({

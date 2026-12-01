@@ -34,6 +34,17 @@ export interface PaymentProvider {
    */
   checkPayoutStatus?(reference: string, currency?: string, providerPayoutId?: string): Promise<PaymentStatusResponse>
 
+  /**
+   * Read the live float in a provider account.
+   *
+   * Optional because it is a separate product on the provider side and not
+   * every adapter implements it. Callers must treat `undefined` as "this
+   * adapter cannot tell you" rather than as a zero balance — the distinction
+   * matters on the finance page, where a zero must never be shown for an
+   * account that simply was not queried.
+   */
+  checkBalance?(currency?: string): Promise<ProviderBalanceResponse>
+
   // Check payment status (optional, but some providers require it)
   checkPaymentStatus?(reference: string, currency?: string, providerPaymentId?: string): Promise<PaymentStatusResponse>
 
@@ -125,6 +136,23 @@ export interface PaymentStatusResponse {
   providerPaymentId?: string
   failureReason?: string
   httpStatus?: number
+  raw?: Record<string, any>
+}
+
+export interface ProviderBalanceResponse {
+  success: boolean
+  /** The provider account number the float belongs to. */
+  accountNumber?: string
+  currency: string
+  /**
+   * Float available in that account, in MAJOR units (what the provider reports).
+   * `null` means the provider answered but did not include a readable balance —
+   * never coerce that to 0, which would read as "empty account".
+   */
+  balance: number | null
+  /** Provider-reported account status, e.g. `active`, `suspended`. */
+  status?: string
+  failureReason?: string
   raw?: Record<string, any>
 }
 
