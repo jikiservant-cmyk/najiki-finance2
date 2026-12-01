@@ -39,6 +39,14 @@ import {
   flushPendingNotificationsForPayment,
   reconcileSinglePaymentById,
 } from '@/lib/reconcile-payments'
+import {
+  payoutAmountMatches,
+  providerIdMatches as payoutProviderIdMatches,
+  reconcileSinglePayoutById,
+  settlePayoutFailure,
+  settlePayoutSuccess,
+} from '@/lib/payouts'
+import { classifyPayoutProviderStatus } from '@/lib/payout-policy'
 
 /** Providers retry with at-least-once semantics; 64 KB is far above any real payload. */
 const MAX_WEBHOOK_BYTES = 64 * 1024
@@ -131,6 +139,26 @@ export async function POST(
           paymentType: { select: { code: true } },
         },
       })
+
+      // A withdrawal is signed with the SAME per-tenant webhook secret a
+      // collection is, so the signature has to be verified against that
+      // tenant's credentials before the payout branch below can run. Looking
+      // only at `payment_intents` made every payout callback fail
+      // verification against the platform secret — the tenants whose payouts
+      // matter most are precisely the ones with their own credentials.
+      const payoutIntent = intent
+        ? null
+        : await db.payoutIntent.findUnique({
+            where: { reference: tentativeReference },
+            select: {
+              id: true,
+              status: true,
+              tenantId: true,
+              providerId: true,
+              tenant: { select: { code: true } },
+            },
+          })
+
       if (intent) {
         matchedIntentForWakeup = {
           id: intent.id,
@@ -138,15 +166,27 @@ export async function POST(
           lastPolledAt: intent.lastPolledAt,
         }
       }
+
       const intentMeta = safeJsonObject(intent?.metadata)
       const isPlatformPayment = isPlatformFeeType(
         intent?.paymentType?.code ?? (intentMeta?.paymentTypeCode as string | undefined)
       )
-      if (intent?.tenantId && !isPlatformPayment) {
+      const credentialTenant = intent?.tenantId
+        ? { tenantId: intent.tenantId, providerId: intent.providerId, tenant: intent.tenant, platform: isPlatformPayment }
+        : payoutIntent?.tenantId
+          ? {
+              tenantId: payoutIntent.tenantId,
+              providerId: payoutIntent.providerId,
+              tenant: payoutIntent.tenant,
+              platform: false,
+            }
+          : null
+
+      if (credentialTenant && !credentialTenant.platform) {
         const resolved = await resolveTenantOrPlatformCredentials(
-          intent.tenantId,
-          intent.providerId,
-          intent.tenant?.code
+          credentialTenant.tenantId,
+          credentialTenant.providerId,
+          credentialTenant.tenant?.code
         )
         if (!resolved) {
           console.error(`[Webhook] Tenant credentials unavailable for ${tentativeReference}; refusing platform fallback`)
@@ -326,6 +366,18 @@ export async function POST(
     const paymentIntent = await getPaymentByReference(parsedWebhook.reference)
 
     if (!paymentIntent) {
+      // Not a collection — maybe a withdrawal. Both live on the same callback
+      // endpoint and share a signing scheme, so the reference decides which
+      // table settles it. A payout is resolved by the same rules a collection
+      // is: provider-must-match, amount gate, idempotent settlement.
+      const payoutOutcome = await settleInboundPayoutWebhook({
+        parsedWebhook,
+        normalizedProvider,
+        webhookLogId: webhookLog.id,
+        sanitizedPayload,
+      })
+      if (payoutOutcome) return payoutOutcome
+
       await db.webhookLog.update({
         where: { id: webhookLog.id },
         data: { processingError: 'Payment not found', processed: true },
@@ -530,4 +582,150 @@ export async function POST(
     console.error(`Webhook error (${normalizedProvider}):`, error)
     return NextResponse.json({ error: 'Internal server error' }, { status: 500 })
   }
+}
+
+/**
+ * Settle an inbound provider callback for a *payout*.
+ *
+ * Returns `null` when the reference is not a payout either, so the caller can
+ * answer 404 exactly as it did before this existed. Everything else follows the
+ * collection path:
+ *
+ *   • the payout must belong to the provider that signed the request, or a
+ *     correctly signed body from provider A could settle a payout created
+ *     through provider B;
+ *   • the reported amount and currency must match the stored intent exactly —
+ *     a provider talking about a different amount is talking about a different
+ *     transaction, and this one moves money out;
+ *   • settlement is idempotent, so a retried delivery is a no-op rather than a
+ *     second notification or a second ledger effect.
+ */
+async function settleInboundPayoutWebhook(input: {
+  parsedWebhook: ParsedWebhookLike
+  normalizedProvider: string
+  webhookLogId: string
+  sanitizedPayload: string
+}): Promise<Response | null> {
+  const { parsedWebhook, normalizedProvider, webhookLogId, sanitizedPayload } = input
+
+  const payout = await db.payoutIntent.findUnique({
+    where: { reference: parsedWebhook.reference },
+    include: {
+      application: true,
+      tenant: true,
+      provider: { select: { code: true } },
+    },
+  })
+
+  if (!payout) return null
+
+  if (String(payout.provider?.code || '').toLowerCase() !== normalizedProvider) {
+    await db.webhookLog.update({
+      where: { id: webhookLogId },
+      data: {
+        processed: true,
+        processingError: `PAYOUT_PROVIDER_MISMATCH intent=${payout.provider?.code} route=${normalizedProvider}`,
+      },
+    })
+    console.error(
+      `[Webhook] Rejected ${normalizedProvider} callback for payout ${payout.reference}: ` +
+        `payout belongs to provider "${payout.provider?.code}".`
+    )
+    return NextResponse.json({ error: 'Provider mismatch' }, { status: 409 })
+  }
+
+  const expectedAmount = Number(payout.amount)
+  if (!payoutAmountMatches(expectedAmount, payout.currency, parsedWebhook.amount)) {
+    await db.webhookLog.update({
+      where: { id: webhookLogId },
+      data: {
+        processed: true,
+        processingError: `PAYOUT_AMOUNT_MISMATCH expected=${expectedAmount} reported=${parsedWebhook.amount}`,
+      },
+    })
+    await db.payoutTransaction.create({
+      data: {
+        payoutIntentId: payout.id,
+        status: 'disputed',
+        rawProviderResponse: sanitizedPayload,
+        note: `AMOUNT_MISMATCH | expected ${expectedAmount} ${payout.currency}, got ${parsedWebhook.amount} ${parsedWebhook.currency || ''}`,
+      },
+    })
+    return NextResponse.json({ error: 'Amount mismatch' }, { status: 422 })
+  }
+
+  if (
+    parsedWebhook.currency &&
+    String(parsedWebhook.currency).toUpperCase() !== String(payout.currency).toUpperCase()
+  ) {
+    await db.webhookLog.update({
+      where: { id: webhookLogId },
+      data: {
+        processed: true,
+        processingError: `PAYOUT_CURRENCY_MISMATCH expected=${payout.currency} reported=${parsedWebhook.currency}`,
+      },
+    })
+    return NextResponse.json({ error: 'Currency mismatch' }, { status: 422 })
+  }
+
+  if (payout.status === 'success' || payout.status === 'failed') {
+    await db.webhookLog.update({
+      where: { id: webhookLogId },
+      data: { processed: true },
+    })
+    return NextResponse.json({ success: true, duplicate: true })
+  }
+
+  const mapped = classifyPayoutProviderStatus(parsedWebhook.status)
+
+  if (mapped === 'success') {
+    if (
+      !payoutProviderIdMatches(
+        payout.reference,
+        payout.providerPayoutId,
+        parsedWebhook.providerPaymentId
+      )
+    ) {
+      await db.webhookLog.update({
+        where: { id: webhookLogId },
+        data: {
+          processed: true,
+          processingError: `PAYOUT_ID_MISMATCH stored=${payout.providerPayoutId} reported=${parsedWebhook.providerPaymentId}`,
+        },
+      })
+      return NextResponse.json({ error: 'Transaction mismatch' }, { status: 409 })
+    }
+
+    await settlePayoutSuccess({
+      payoutIntentId: payout.id,
+      providerPayoutId: parsedWebhook.providerPaymentId,
+      rawProviderResponse: sanitizedPayload,
+      note: 'PAYOUT_WEBHOOK_UPDATE',
+    })
+  } else if (mapped === 'failed') {
+    await settlePayoutFailure({
+      payoutIntentId: payout.id,
+      reason: parsedWebhook.failureReason || 'Provider reported the withdrawal failed',
+      providerStatus: String(parsedWebhook.status),
+    })
+  }
+  // Anything else is a pending/unknown status: acknowledge it, change nothing.
+  // The reconciliation sweep keeps polling until the provider is terminal.
+
+  await db.webhookLog.update({
+    where: { id: webhookLogId },
+    data: { processed: true },
+  })
+
+  return NextResponse.json({ success: true, payout: true })
+}
+
+/** Shape of what providers/livepay.ts returns; avoids a circular type import. */
+interface ParsedWebhookLike {
+  reference: string
+  providerPaymentId?: string
+  status: string
+  amount?: number | string
+  currency?: string
+  failureReason?: string
 }

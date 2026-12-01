@@ -142,6 +142,12 @@ export const config = {
     // login redirect instead of JSON — the same class of failure that hid the
     // Africa's Talking delivery-report route behind a permanent 401. The
     // trailing slash keeps `/api/messaging/sms-admin` out of the exemption.
-    '/((?!_next/static|_next/image|favicon.ico|manifest.json|manifest.webmanifest|sw.js|icons|logo.svg|robots.txt|api/webhooks/|api/cron/|api/qstash/|api/payments/|api/payments$|api/payments/intent|api/messaging/send|api/messaging/callback|api/messaging/sms/|api/health).*)',
+    // `api/payouts` (the disbursement mirror of `api/payments`) authenticates
+    // with the same partner API key and must be reachable without a Supabase
+    // session for exactly the reason `api/payments` is: a login redirect instead
+    // of JSON is what surfaced to partners as "NaJiki gateway error (500)".
+    // The trailing slash keeps a future `/api/payouts-admin` out of the
+    // exemption, and the bare path is listed explicitly for GET /api/payouts.
+    '/((?!_next/static|_next/image|favicon.ico|manifest.json|manifest.webmanifest|sw.js|icons|logo.svg|robots.txt|api/webhooks/|api/cron/|api/qstash/|api/payments/|api/payments$|api/payments/intent|api/payouts/|api/payouts$|api/payouts/intent|api/messaging/send|api/messaging/callback|api/messaging/sms/|api/health).*)',
   ],
 }

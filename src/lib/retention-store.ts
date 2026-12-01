@@ -39,6 +39,8 @@ export function resolveSmsContentRetentionDays(raw = process.env.SMS_CONTENT_RET
 export interface RetentionReport {
   /** Records whose phone number was masked or purged. */
   paymentIntentsRedacted: number
+  /** Withdrawals whose destination number was masked or purged. */
+  payoutIntentsRedacted: number
   smsMessagesRedacted: number
   smsBodiesPurged: number
   /** True when the batch limit was hit and another run is needed. */
@@ -79,6 +81,7 @@ export async function applyPhoneRetention(
 
   const empty: RetentionReport = {
     paymentIntentsRedacted: 0,
+    payoutIntentsRedacted: 0,
     smsMessagesRedacted: 0,
     smsBodiesPurged: 0,
     truncated: false,
@@ -92,13 +95,24 @@ export async function applyPhoneRetention(
   const cutoff = retentionCutoff(phoneDisabled ? 90 : days, now)
   const bodyCutoff = retentionCutoff(resolveSmsContentRetentionDays(), now)
 
-  const [intents, messages, bodies] = await Promise.all([
+  const [intents, payouts, messages, bodies] = await Promise.all([
     phoneDisabled ? Promise.resolve([]) : db.paymentIntent.findMany({
       where: { phoneNumber: { not: null }, phoneRedactedAt: null, createdAt: { lt: cutoff } },
       select: { id: true, phoneNumber: true },
       orderBy: { createdAt: 'asc' },
       take: batchSize + 1,
     }),
+    // Withdrawal destinations are personal data for exactly the same reason a
+    // payer's number is — arguably more so, because that number received money.
+    // `phoneNumber` is NOT NULL on a payout, so purge writes a marker.
+    phoneDisabled
+      ? Promise.resolve([])
+      : db.payoutIntent.findMany({
+          where: { phoneRedactedAt: null, createdAt: { lt: cutoff } },
+          select: { id: true, phoneNumber: true },
+          orderBy: { createdAt: 'asc' },
+          take: batchSize + 1,
+        }),
     phoneDisabled ? Promise.resolve([]) : db.smsMessage.findMany({
       where: { recipientRedactedAt: null, createdAt: { lt: cutoff },
         status: { in: ['delivered', 'failed', 'unknown'] } },
@@ -117,9 +131,14 @@ export async function applyPhoneRetention(
   ])
 
   const intentBatch = intents.slice(0, batchSize)
+  const payoutBatch = payouts.slice(0, batchSize)
   const messageBatch = messages.slice(0, batchSize)
   const bodyBatch = bodies.slice(0, batchSize)
-  const truncated = intents.length > batchSize || messages.length > batchSize || bodies.length > batchSize
+  const truncated =
+    intents.length > batchSize ||
+    payouts.length > batchSize ||
+    messages.length > batchSize ||
+    bodies.length > batchSize
 
   const report: RetentionReport = {
     ...empty,
@@ -129,6 +148,7 @@ export async function applyPhoneRetention(
 
   if (dryRun) {
     report.paymentIntentsRedacted = intentBatch.length
+    report.payoutIntentsRedacted = payoutBatch.length
     report.smsMessagesRedacted = messageBatch.length
     report.smsBodiesPurged = bodyBatch.length
     return report
@@ -151,6 +171,15 @@ export async function applyPhoneRetention(
         data: { phoneNumber: null, phoneRedactedAt: now },
       })
       report.paymentIntentsRedacted = result.count
+    }
+
+    if (payoutBatch.length > 0) {
+      // `phoneNumber` is NOT NULL on a payout, so purge writes a marker.
+      const result = await db.payoutIntent.updateMany({
+        where: { id: { in: payoutBatch.map((row) => row.id) } },
+        data: { phoneNumber: REDACTED_RECIPIENT, phoneRedactedAt: now },
+      })
+      report.payoutIntentsRedacted = result.count
     }
 
     if (messageBatch.length > 0) {
@@ -178,6 +207,17 @@ export async function applyPhoneRetention(
       },
     })
     report.paymentIntentsRedacted += 1
+  }
+
+  for (const row of payoutBatch) {
+    await db.payoutIntent.update({
+      where: { id: row.id },
+      data: {
+        phoneNumber: maskPhoneNumber(row.phoneNumber ?? ''),
+        phoneRedactedAt: now,
+      },
+    })
+    report.payoutIntentsRedacted += 1
   }
 
   for (const row of messageBatch) {

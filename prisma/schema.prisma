@@ -50,6 +50,8 @@ model Application {
   paymentIntents        PaymentIntent[]
   internalNotifications InternalNotification[]
   smsMessages           SmsMessage[]
+  payoutIntents         PayoutIntent[]
+  payoutNotifications   PayoutNotification[]
 
   @@map("applications")
   @@schema("public")
@@ -129,6 +131,7 @@ model Provider {
   paymentIntents        PaymentIntent[]
   webhookLogs           WebhookLog[]
   tenantProviderConfigs TenantProviderConfig[]
+  payoutIntents         PayoutIntent[]
 
   @@map("providers")
   @@schema("public")
@@ -149,6 +152,7 @@ model Tenant {
   paymentIntents        PaymentIntent[]
   tenantProviderConfigs TenantProviderConfig[]
   wallets               WalletAccount[]
+  payoutIntents         PayoutIntent[]
 
   @@unique([applicationId, code])
   @@map("tenants")
@@ -364,6 +368,8 @@ model LedgerEntry {
   wallet            WalletAccount  @relation(fields: [walletId], references: [id])
   paymentIntentId   String?        @map("payment_intent_id")
   paymentIntent     PaymentIntent? @relation(fields: [paymentIntentId], references: [id])
+  payoutIntentId    String?        @map("payout_intent_id")
+  payoutIntent      PayoutIntent?  @relation(fields: [payoutIntentId], references: [id])
   direction         String         // 'credit' | 'debit'
   amountMinor       BigInt         @map("amount_minor")
   currency          String         @default("UGX")
@@ -373,7 +379,128 @@ model LedgerEntry {
   createdAt         DateTime       @default(now()) @map("created_at")
 
   @@index([walletId, createdAt])
+  @@index([payoutIntentId])
   @@map("ledger_entries")
+  @@schema("public")
+}
+
+/// A send-money / withdrawal request: money leaving a tenant wallet.
+///
+/// The mirror image of `PaymentIntent`, with two deliberate differences:
+///
+///   1. **The destination is a mobile-money wallet**, not an invoice. A payout
+///      cannot be *requested* by the person receiving it — the tenant app asks
+///      for it on their behalf — so the phone number is not merely a payer
+///      identifier, it is where the money goes.
+///   2. **The money moves through the ledger.** A collection credits a wallet
+///      after the provider confirms; a payout debits it *before* the provider is
+///      called (see `src/lib/payouts.ts`), so a wallet can never be overdrawn by
+///      two concurrent-withdrawal races. If the provider then rejects the
+///      transfer, the debit is reversed inside the same settlement transaction.
+model PayoutIntent {
+  id            String       @id @default(cuid())
+  applicationId String       @map("application_id")
+  application   Application  @relation(fields: [applicationId], references: [id])
+  tenantId      String?      @map("tenant_id")
+  tenant        Tenant?      @relation(fields: [tenantId], references: [id])
+  providerId    String       @map("provider_id")
+  provider      Provider     @relation(fields: [providerId], references: [id])
+
+  /// Opaque identifier in the calling app's world (a member id, a claim id).
+  externalEntityId String? @map("external_entity_id")
+
+  reference       String @unique
+  /// Idempotency is scoped per application, exactly like `PaymentIntent`:
+  /// two partners may pick the same key without colliding.
+  idempotencyKey  String @map("idempotency_key")
+
+  amount      Decimal @db.Decimal(14, 2)
+  currency    String  @default("UGX")
+  /// The mobile-money wallet the money is sent TO.
+  phoneNumber String  @map("phone_number")
+
+  providerPayoutId String? @map("provider_payout_id")
+
+  /// pending | processing | success | failed
+  status        String  @default("pending")
+  metadata      String  @default("{}")
+  failureReason String? @map("failure_reason")
+  /// True when the provider's answer to *initiate* was ambiguous (timeout,
+  /// connection reset) and the transfer may or may not exist. Such a row is
+  /// never retried blindly — it is reconciled against the provider first.
+  ambiguous     Boolean @default(false)
+
+  createdAt    DateTime  @map("created_at") @default(now())
+  updatedAt    DateTime  @updatedAt @map("updated_at")
+  completedAt  DateTime? @map("completed_at")
+  lastPolledAt DateTime? @map("last_polled_at")
+
+  /// When the destination number was masked by the retention worker.
+  phoneRedactedAt DateTime? @map("phone_redacted_at")
+
+  ledgerEntries LedgerEntry[]
+  transactions  PayoutTransaction[]
+  notifications PayoutNotification[]
+
+  @@unique([applicationId, idempotencyKey])
+  @@index([status, lastPolledAt])
+  @@index([applicationId, status, createdAt])
+  @@index([tenantId])
+  @@index([providerPayoutId])
+  @@map("payout_intents")
+  @@schema("public")
+}
+
+/// Append-only audit trail for a payout, one row per event.
+model PayoutTransaction {
+  id                  String       @id @default(cuid())
+  payoutIntentId      String       @map("payout_intent_id")
+  payoutIntent        PayoutIntent @relation(fields: [payoutIntentId], references: [id])
+  status              String
+  rawProviderResponse String?      @map("raw_provider_response")
+  note                String?
+  createdAt           DateTime     @default(now()) @map("created_at")
+
+  @@index([payoutIntentId])
+  @@index([createdAt])
+  @@map("payout_transactions")
+  @@schema("public")
+}
+
+/// Outbound partner webhook for a payout.
+///
+/// A separate table rather than a nullable `payout_intent_id` on
+/// `internal_notifications`: that table's rows are selected by
+/// `payment_intent_id` in five places, and making the column nullable to carry a
+/// different kind of money movement is how a payout notification ends up
+/// delivered twice or replayed for a payment. The payload shape and signatures
+/// are identical, so a partner implements one verifier.
+model PayoutNotification {
+  id             String       @id @default(cuid())
+  payoutIntentId String       @map("payout_intent_id")
+  payoutIntent   PayoutIntent @relation(fields: [payoutIntentId], references: [id])
+  applicationId  String       @map("application_id")
+  application    Application  @relation(fields: [applicationId], references: [id])
+
+  url     String
+  payload String
+
+  /// pending | delivered | failed_retrying | failed_exhausted | dispatched
+  status       String  @default("pending")
+  attemptCount Int     @map("attempt_count") @default(0)
+  maxAttempts  Int     @map("max_attempts") @default(5)
+
+  lastAttemptAt      DateTime? @map("last_attempt_at")
+  nextRetryAt        DateTime? @map("next_retry_at")
+  lastResponseStatus Int?      @map("last_response_status")
+  lastResponseBody   String?   @map("last_response_body")
+
+  createdAt DateTime @map("created_at") @default(now())
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  @@index([payoutIntentId])
+  @@index([status, nextRetryAt])
+  @@map("payout_notifications")
   @@schema("public")
 }
 

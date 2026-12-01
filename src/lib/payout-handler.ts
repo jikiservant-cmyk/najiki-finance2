@@ -1,0 +1,627 @@
+// Shared handler for POST /api/payouts (and its /api/payouts/intent alias).
+//
+// This is the disbursement mirror of `payment-intent-handler.ts`, and the
+// ordering is the same, for the same reasons:
+//
+//   1. rate limit (cheap, before touching the DB)
+//   2. authenticate the API key     ← before anything that reveals data
+//   3. validate + normalise the body
+//   4. idempotency lookup, scoped to the authenticated application
+//   5. resolve tenant + provider
+//   6. DEBIT the wallet (conditional, atomic — see payouts.ts)
+//   7. create the payout row, then call the provider
+//
+// Step 6 before step 7 is deliberate. If the provider is called first and the
+// debit second, a crash between them sends money that was never deducted from
+// any wallet. If the debit is first and the process dies before the provider is
+// called, the worst case is a `pending` payout whose debit is reversed by the
+// reconciliation sweep — a recoverable state, and the only direction in which
+// an interruption is safe.
+
+import { NextResponse } from 'next/server'
+import { randomBytes } from 'crypto'
+import { db } from '@/lib/db'
+import { getPaymentProvider, getPayoutProviders, isPayoutCapable, providerDisplayName } from '@/lib/providers'
+import { CreatePayoutRequestSchema } from '@/lib/schemas'
+import { checkRateLimit, clientIdentifier } from '@/lib/rate-limit'
+import { findApplicationByApiKey } from '@/lib/application-auth'
+import { resolveTenantOrPlatformCredentials } from '@/lib/tenant-credentials'
+import { appRequiresTenantCredentials } from '@/lib/constants'
+import { toMinorUnits, minorUnitsToDecimalString } from '@/lib/money'
+import { safeJsonObject } from '@/lib/json'
+import { checkPayoutPhone, resolvePayoutTenant } from '@/lib/payout-security'
+import {
+  decidePayoutBalance,
+  isTerminalPayoutStatus,
+  resolvePayoutLedgerMode,
+  resolvePayoutMaxMinor,
+  resolvePayoutMinMinor,
+} from '@/lib/payout-policy'
+import {
+  debitWalletForPayout,
+  processPayout,
+  reversePayoutDebit,
+} from '@/lib/payouts'
+import { paymentCorsHeaders } from '@/lib/payment-intent-handler'
+
+/**
+ * `SACCO-OUT-<time>-<rand>` — the `OUT` segment is fixed, not the caller's
+ * reason code.
+ *
+ * It is the only thing that tells a withdrawal reference from a collection one
+ * at a glance in a provider dashboard, and the inbound webhook resolves a
+ * reference against `payment_intents` first. A reason-derived segment ("SAV")
+ * would produce references indistinguishable from deposits.
+ */
+function generatePayoutReference(appCode: string): string {
+  const time = Date.now().toString(16).slice(-8).toUpperCase()
+  const rand = randomBytes(5).toString('hex').toUpperCase()
+  // LivePay caps a reference at 30 characters; keep the whole thing inside it.
+  return `${appCode.slice(0, 6).toUpperCase()}-OUT-${time}-${rand}`.slice(0, 30)
+}
+
+function rateLimitResponse(decision: { status: number; message: string; retryAfter?: string }) {
+  const headers: Record<string, string> = {}
+  if (decision.retryAfter) headers['Retry-After'] = decision.retryAfter
+  return NextResponse.json({ error: decision.message }, { status: decision.status, headers })
+}
+
+/** snake_case aliases, exactly as the deposit handler accepts them. */
+function normaliseBody(raw: any): any {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return raw
+  const out: any = { ...raw }
+  if (out.application_code && !out.applicationCode) out.applicationCode = out.application_code
+  if (out.tenant_code && !out.tenantCode) out.tenantCode = out.tenant_code
+  if (out.external_entity_id && !out.externalEntityId) out.externalEntityId = out.external_entity_id
+  if (out.phone_number && !out.phoneNumber) out.phoneNumber = out.phone_number
+  if (out.idempotency_key && !out.idempotencyKey) out.idempotencyKey = out.idempotency_key
+  if (out.provider_code && !out.providerCode) out.providerCode = out.provider_code
+  if (out.reason_code && !out.reasonCode) out.reasonCode = out.reason_code
+  if (typeof out.amount === 'string') {
+    const n = Number(out.amount)
+    if (Number.isFinite(n)) out.amount = n
+  }
+  return out
+}
+
+export function payoutCorsHeaders(request: Request) {
+  return paymentCorsHeaders(request)
+}
+
+export async function handleCreatePayout(request: Request) {
+  try {
+    // ── 1. Coarse per-IP guard ────────────────────────────────────────────────
+    // Tighter than deposits (30/min vs 60): a burst of withdrawals is either a
+    // bug in a partner or someone trying to drain a wallet.
+    const ipDecision = await checkRateLimit('payouts-ip', clientIdentifier(request), {
+      tokens: 30,
+      window: '1 m',
+      timeoutMs: 3000,
+    })
+    if (!ipDecision.ok) return rateLimitResponse(ipDecision)
+
+    // ── 2. Authenticate ───────────────────────────────────────────────────────
+    let apiKey: string | null = null
+    const authHeader = request.headers.get('Authorization')
+    if (authHeader) {
+      const trimmed = authHeader.trim()
+      if (trimmed.toLowerCase().startsWith('bearer ')) apiKey = trimmed.slice(7).trim()
+      else if (trimmed.toLowerCase().startsWith('apikey ')) apiKey = trimmed.slice(7).trim()
+      else if (trimmed.toLowerCase().startsWith('token ')) apiKey = trimmed.slice(6).trim()
+      else if (trimmed) apiKey = trimmed
+    }
+    if (!apiKey) apiKey = request.headers.get('x-api-key')?.trim() || request.headers.get('X-API-KEY')?.trim() || null
+    if (!apiKey) {
+      return NextResponse.json({ error: 'Missing or invalid authorization header' }, { status: 401 })
+    }
+
+    // A partner that can create deposits but is compromised must not be able to
+    // drain wallets at deposit speed. 10/min per key is generous for payouts.
+    const keyDecision = await checkRateLimit('payouts-key', apiKey, { tokens: 10, window: '1 m', timeoutMs: 3000 })
+    if (!keyDecision.ok) return rateLimitResponse(keyDecision)
+
+    let rawBody: any
+    try {
+      rawBody = await request.json()
+    } catch {
+      return NextResponse.json({ error: 'Invalid JSON body' }, { status: 400 })
+    }
+
+    const normalised = normaliseBody(rawBody)
+    const validatedBody = CreatePayoutRequestSchema.parse(normalised)
+
+    const auth = await findApplicationByApiKey(apiKey, { code: validatedBody.applicationCode })
+    const application = auth?.application ?? null
+
+    if (!application) {
+      return NextResponse.json(
+        { error: 'Invalid or inactive application, or invalid API key' },
+        { status: 401 }
+      )
+    }
+
+    // ── 4. Idempotency, scoped to the application ────────────────────────────
+    const existing = await db.payoutIntent.findFirst({
+      where: { applicationId: application.id, idempotencyKey: validatedBody.idempotencyKey },
+    })
+    if (existing) {
+      return NextResponse.json({
+        payoutId: existing.id,
+        reference: existing.reference,
+        status: existing.status,
+        amount: Number(existing.amount),
+        currency: existing.currency,
+        duplicate: true,
+      })
+    }
+
+    // ── Destination number ───────────────────────────────────────────────────
+    const phoneCheck = checkPayoutPhone(validatedBody.phoneNumber)
+    if (!phoneCheck.ok) {
+      return NextResponse.json(
+        {
+          error: `Invalid destination number: ${phoneCheck.detail}`,
+          code: `PAYOUT_PHONE_${phoneCheck.reason}`,
+          phoneNumber: phoneCheck.normalized ? undefined : validatedBody.phoneNumber,
+        },
+        { status: 400 }
+      )
+    }
+
+    // ── Provider selection ───────────────────────────────────────────────────
+    const requestedProviderCode = validatedBody.providerCode?.trim().toLowerCase()
+    if (requestedProviderCode && !isPayoutCapable(requestedProviderCode)) {
+      return NextResponse.json(
+        {
+          error: `Provider "${requestedProviderCode}" is not available for withdrawals.`,
+          availableProviders: getPayoutProviders(),
+        },
+        { status: 400 }
+      )
+    }
+
+    const usableProviderWhere = {
+      isActive: true,
+      code: { in: getPayoutProviders() },
+    } as const
+
+    const configuredDefaultCode = (process.env.DEFAULT_PROVIDER_CODE || '').trim().toLowerCase()
+
+    const [requestedProvider, configuredDefaultProvider] = await Promise.all([
+      requestedProviderCode
+        ? db.provider.findFirst({ where: { ...usableProviderWhere, code: requestedProviderCode } })
+        : Promise.resolve(null),
+      configuredDefaultCode && isPayoutCapable(configuredDefaultCode)
+        ? db.provider.findFirst({ where: { ...usableProviderWhere, code: configuredDefaultCode } })
+        : Promise.resolve(null),
+    ])
+
+    let provider =
+      requestedProvider ??
+      configuredDefaultProvider ??
+      (await db.provider.findFirst({
+        where: usableProviderWhere,
+        orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+      }))
+
+    if (!provider) {
+      return NextResponse.json(
+        { error: 'No payout-capable provider is active.', availableProviders: getPayoutProviders() },
+        { status: 503 }
+      )
+    }
+
+    // ── Tenant resolution ────────────────────────────────────────────────────
+    const tenants = await db.tenant.findMany({
+      where: { applicationId: application.id, isActive: true },
+    })
+    const tenantResolution = resolvePayoutTenant({
+      requestedTenantCode: validatedBody.tenantCode,
+      availableTenantCodes: tenants.map((t) => t.code),
+      requiresTenant: appRequiresTenantCredentials(application.code),
+    })
+    if (!tenantResolution.ok) {
+      return NextResponse.json(
+        {
+          error: tenantResolution.detail,
+          code: `PAYOUT_${tenantResolution.reason}`,
+          availableTenants: tenants.map((t) => t.code),
+        },
+        { status: tenantResolution.reason === 'UNKNOWN_TENANT' ? 404 : 400 }
+      )
+    }
+
+    const tenant =
+      tenants.find((t) => t.code === tenantResolution.tenantCode) ??
+      tenants.find((t) => t.code.toLowerCase() === tenantResolution.tenantCode.toLowerCase())!
+
+    // The tenant's own provider preference wins when the caller did not name one.
+    if (tenant.defaultProviderId && !requestedProvider) {
+      const tenantProvider = await db.provider.findFirst({
+        where: { ...usableProviderWhere, id: tenant.defaultProviderId },
+      })
+      if (tenantProvider) provider = tenantProvider
+    }
+
+    // Credentials are checked BEFORE the debit: a payout we cannot sign never
+    // touches the wallet.
+    const credentials = await resolveTenantOrPlatformCredentials(tenant.id, provider.id, tenant.code)
+    if (!credentials) {
+      return NextResponse.json(
+        {
+          error:
+            `Tenant "${tenant.code}" has no active credentials configured for ${providerDisplayName(provider.code)}. ` +
+            'Withdrawals need a disbursement-enabled provider account — configure per-tenant credentials in Setup.',
+          availableProviders: getPayoutProviders(),
+        },
+        { status: 503 }
+      )
+    }
+
+    // ── Amount bounds (before the debit, so the response names the right bound)
+    const amountMinor = toMinorUnits(validatedBody.amount, validatedBody.currency)
+    const preflight = decidePayoutBalance({
+      availableMinor: amountMinor, // bound check only; balance is checked under lock below
+      requestedMinor: amountMinor,
+      floorMinor: resolvePayoutMinMinor(),
+      ceilingMinor: resolvePayoutMaxMinor(),
+      mode: resolvePayoutLedgerMode(),
+    })
+    if (!preflight.ok && (preflight.reason === 'BELOW_MINIMUM' || preflight.reason === 'ABOVE_MAXIMUM')) {
+      return NextResponse.json(
+        {
+          error:
+            preflight.reason === 'BELOW_MINIMUM'
+              ? `Withdrawal is below the minimum of ${minorUnitsToDecimalString(resolvePayoutMinMinor(), validatedBody.currency)} ${validatedBody.currency}.`
+              : `Withdrawal is above the single-payment maximum of ${minorUnitsToDecimalString(resolvePayoutMaxMinor(), validatedBody.currency)} ${validatedBody.currency}.`,
+          code: `PAYOUT_${preflight.reason}`,
+          minimum: Number(minorUnitsToDecimalString(resolvePayoutMinMinor(), validatedBody.currency)),
+          maximum: Number(minorUnitsToDecimalString(resolvePayoutMaxMinor(), validatedBody.currency)),
+        },
+        { status: 400 }
+      )
+    }
+
+    // ── Create the intent, then DEBIT ────────────────────────────────────────
+    const reference = generatePayoutReference(application.code)
+    const ledgerMode = resolvePayoutLedgerMode()
+    const metadata = {
+      ...(validatedBody.metadata ?? {}),
+      ...(validatedBody.reasonCode ? { reasonCode: validatedBody.reasonCode } : {}),
+      credentialSource: credentials.source,
+      requestedTenantCode: validatedBody.tenantCode,
+      ledgerMode,
+    }
+
+    let payoutIntent: any
+    try {
+      payoutIntent = await db.payoutIntent.create({
+        data: {
+          applicationId: application.id,
+          tenantId: tenant.id,
+          providerId: provider.id,
+          externalEntityId: validatedBody.externalEntityId ?? null,
+          reference,
+          idempotencyKey: validatedBody.idempotencyKey,
+          amount: validatedBody.amount,
+          currency: validatedBody.currency,
+          phoneNumber: phoneCheck.normalized,
+          status: 'pending',
+          metadata: JSON.stringify(metadata),
+        },
+      })
+    } catch (e: any) {
+      if (e?.code === 'P2002') {
+        const raced = await db.payoutIntent.findFirst({
+          where: { applicationId: application.id, idempotencyKey: validatedBody.idempotencyKey },
+        })
+        if (raced) {
+          return NextResponse.json({
+            payoutId: raced.id,
+            reference: raced.reference,
+            status: raced.status,
+            amount: Number(raced.amount),
+            currency: raced.currency,
+            duplicate: true,
+          })
+        }
+      }
+      throw e
+    }
+
+    const debit = await debitWalletForPayout({
+      payoutIntentId: payoutIntent.id,
+      tenantId: tenant.id,
+      appCode: application.code.toLowerCase(),
+      currency: validatedBody.currency,
+      amountMinor,
+      mode: ledgerMode,
+    })
+
+    if (!debit.ok) {
+      // Nothing moved. Move the intent to `failed` (not delete — the attempt is
+      // audit data an operator needs when a member says "my withdrawal failed").
+      await db.payoutIntent
+        .update({
+          where: { id: payoutIntent.id },
+          data: {
+            status: 'failed',
+            failureReason: debit.decision.detail,
+            completedAt: new Date(),
+          },
+        })
+        .catch(() => {})
+      await db.payoutTransaction
+        .create({
+          data: {
+            payoutIntentId: payoutIntent.id,
+            status: 'failed',
+            note: `PAYOUT_REJECTED_BEFORE_PROVIDER | ${debit.decision.detail}`,
+          },
+        })
+        .catch(() => {})
+
+      const httpStatus = debit.decision.reason === 'INSUFFICIENT_FUNDS' ? 409 : 422
+      return NextResponse.json(
+        {
+          error:
+            debit.decision.reason === 'INSUFFICIENT_FUNDS'
+              ? `Insufficient balance in tenant "${tenant.code}" wallet: available ${minorUnitsToDecimalString(
+                  debit.decision.availableMinor,
+                  validatedBody.currency
+                )} ${validatedBody.currency}, requested ${minorUnitsToDecimalString(amountMinor, validatedBody.currency)} ${validatedBody.currency}.`
+              : 'Withdrawal refused by the gateway amount policy.',
+          code: `PAYOUT_${debit.decision.reason}`,
+          payoutId: payoutIntent.id,
+          reference: payoutIntent.reference,
+          status: 'failed',
+          availableBalance: Number(minorUnitsToDecimalString(debit.decision.availableMinor, validatedBody.currency)),
+          requestedAmount: validatedBody.amount,
+          currency: validatedBody.currency,
+        },
+        { status: httpStatus }
+      )
+    }
+
+    // The debit is committed. If this payout turned a wallet negative without
+    // ledger history behind it (shadow mode), say so in the row: every later
+    // report and alert reads that marker rather than recomputing it.
+    const storedMetadata = safeJsonObject(payoutIntent.metadata)
+    await db.payoutIntent
+      .update({
+        where: { id: payoutIntent.id },
+        data: {
+          metadata: JSON.stringify({
+            ...storedMetadata,
+            fundingStatus: debit.unbacked ? 'unbacked' : 'backed',
+            debitBalanceAfterMinor: (debit.balanceAfterMinor ?? 0n).toString(),
+          }),
+        },
+      })
+      .catch(() => {})
+
+    // ── Call the provider ────────────────────────────────────────────────────
+    const result = await processPayout({
+      payoutIntentId: payoutIntent.id,
+      amount: validatedBody.amount,
+      currency: validatedBody.currency,
+      phoneNumber: phoneCheck.normalized,
+      reference: payoutIntent.reference,
+      providerCode: provider.code,
+      description:
+        validatedBody.description ||
+        `Withdrawal${validatedBody.reasonCode ? ` (${validatedBody.reasonCode})` : ''}`,
+      idempotencyKey: validatedBody.idempotencyKey,
+    })
+
+    const updated = await db.payoutIntent.findUnique({ where: { id: payoutIntent.id } })
+    const finalStatus = updated?.status ?? result.status
+    const finalFailure = updated?.failureReason ?? result.failureReason
+
+    // The response distinguishes the three cases a partner has to handle
+    // differently, which is the whole point of the `ambiguous` flag:
+    //
+    //   2xx + success/processing + !ambiguous → money is moving
+    //   2xx + processing + ambiguous          → we do not know; poll, never retry
+    //   4xx                                   → nothing moved; safe to fix & retry
+    if (finalStatus === 'failed') {
+      const rejectedByBalance = String(finalFailure || '').startsWith('PAYOUT_')
+      return NextResponse.json(
+        {
+          error: rejectedByBalance
+            ? finalFailure
+            : `Withdrawal rejected by ${providerDisplayName(provider.code)}: ${finalFailure || 'unknown reason'}`,
+          code: rejectedByBalance ? 'PAYOUT_REFUSED' : 'PAYOUT_PROVIDER_REJECTED',
+          retryable: !rejectedByBalance,
+          payoutId: payoutIntent.id,
+          reference: payoutIntent.reference,
+          status: finalStatus,
+          amount: validatedBody.amount,
+          currency: validatedBody.currency,
+          failureReason: finalFailure,
+          debitReversed: true,
+        },
+        { status: rejectedByBalance ? 409 : 422 }
+      )
+    }
+
+    const ambiguous = updated?.ambiguous === true && !isTerminalPayoutStatus(finalStatus)
+
+    console.log(
+      `[payouts] Created ${payoutIntent.reference} status=${finalStatus} provider=${provider.code} ` +
+        `amount=${validatedBody.amount} ${validatedBody.currency} tenant=${tenant.code} ` +
+        `credentialSource=${credentials.source} ledgerMode=${ledgerMode} unbacked=${debit.unbacked === true} ` +
+        `ambiguous=${ambiguous} balanceAfter=${(debit.balanceAfterMinor ?? 0n).toString()}`
+    )
+
+    return NextResponse.json(
+      {
+        payoutId: payoutIntent.id,
+        reference: payoutIntent.reference,
+        status: finalStatus,
+        amount: validatedBody.amount,
+        currency: validatedBody.currency,
+        tenantCode: tenant.code,
+        providerCode: provider.code,
+        providerPayoutId: updated?.providerPayoutId ?? result.providerPayoutId ?? null,
+        // Tell the caller plainly: do NOT retry on `ambiguous` — poll instead.
+        ambiguous,
+        failureReason: finalFailure,
+        fundingStatus: debit.unbacked ? 'unbacked' : 'backed',
+      },
+      { status: 200 }
+    )
+  } catch (error: any) {
+    if (error && (error.name === 'ZodError' || Array.isArray(error.issues))) {
+      const details = (error.issues || []).map((i: any) => `${i.path?.join('.') || 'body'}: ${i.message}`)
+      return NextResponse.json({ error: 'Validation failed', details }, { status: 400 })
+    }
+    // Never leak internal error text (Prisma hostnames, decryption failures).
+    console.error('Create payout error:', error)
+    return NextResponse.json({ error: 'Internal server error' }, { status: 500 })
+  }
+}
+
+/**
+ * GET /api/payouts — list the calling application's payouts.
+ *
+ * Scoped by the authenticated key, like every other partner read: an API key
+ * never sees another application's withdrawals.
+ */
+export async function handleListPayouts(request: Request) {
+  try {
+    const apiKey =
+      (request.headers.get('Authorization') || '').replace(/^(Bearer|ApiKey|Token)\s+/i, '').trim() ||
+      request.headers.get('x-api-key')?.trim() ||
+      null
+    if (!apiKey) {
+      return NextResponse.json({ error: 'Missing or invalid authorization header' }, { status: 401 })
+    }
+
+    const auth = await findApplicationByApiKey(apiKey)
+    if (!auth?.application) {
+      return NextResponse.json({ error: 'Invalid API key' }, { status: 401 })
+    }
+
+    const url = new URL(request.url)
+    const status = url.searchParams.get('status')
+    const tenantCode = url.searchParams.get('tenantCode')
+    const limit = Math.min(Math.max(Number(url.searchParams.get('limit') || 50), 1), 200)
+
+    const rows = await db.payoutIntent.findMany({
+      where: {
+        applicationId: auth.application.id,
+        ...(status ? { status } : {}),
+        ...(tenantCode ? { tenant: { code: tenantCode } } : {}),
+      },
+      include: { tenant: { select: { code: true, name: true } }, provider: { select: { code: true } } },
+      orderBy: { createdAt: 'desc' },
+      take: limit,
+    })
+
+    return NextResponse.json({
+      payouts: rows.map((row) => ({
+        payoutId: row.id,
+        reference: row.reference,
+        status: row.status,
+        amount: Number(row.amount),
+        currency: row.currency,
+        // Masked: a list endpoint has no need to expose destination numbers.
+        phoneNumber: row.phoneNumber ? `${row.phoneNumber.slice(0, 4)}****${row.phoneNumber.slice(-2)}` : null,
+        tenantCode: row.tenant?.code ?? null,
+        providerCode: row.provider?.code ?? null,
+        providerPayoutId: row.providerPayoutId,
+        ambiguous: row.ambiguous,
+        failureReason: row.failureReason,
+        createdAt: row.createdAt,
+        completedAt: row.completedAt,
+      })),
+    })
+  } catch (error) {
+    console.error('List payouts error:', error)
+    return NextResponse.json({ error: 'Internal server error' }, { status: 500 })
+  }
+}
+
+/**
+ * Refuse a payout that has not reached a terminal state yet.
+ *
+ * Cancelling after `sendPayout` has been called cannot be done safely from the
+ * gateway — the provider may already have queued the transfer — so a cancel is
+ * only offered for rows still `pending` (debit committed, provider not called
+ * successfully). `reversePayoutDebit` is idempotent, so a cancel racing a
+ * reconcile cannot credit twice.
+ */
+export async function handleCancelPayout(request: Request, reference: string) {
+  try {
+    const apiKey =
+      (request.headers.get('Authorization') || '').replace(/^(Bearer|ApiKey|Token)\s+/i, '').trim() ||
+      request.headers.get('x-api-key')?.trim() ||
+      null
+    if (!apiKey) {
+      return NextResponse.json({ error: 'Missing or invalid authorization header' }, { status: 401 })
+    }
+    const auth = await findApplicationByApiKey(apiKey)
+    if (!auth?.application) {
+      return NextResponse.json({ error: 'Invalid API key' }, { status: 401 })
+    }
+
+    const payout = await db.payoutIntent.findUnique({ where: { reference } })
+    if (!payout || payout.applicationId !== auth.application.id) {
+      return NextResponse.json({ error: 'Payout not found' }, { status: 404 })
+    }
+    if (isTerminalPayoutStatus(payout.status)) {
+      return NextResponse.json(
+        { error: `Payout is already ${payout.status} and cannot be cancelled.`, status: payout.status },
+        { status: 409 }
+      )
+    }
+    if (payout.providerPayoutId) {
+      return NextResponse.json(
+        {
+          error:
+            'Payout has already been handed to the provider and cannot be cancelled here. ' +
+            'It will be reconciled to success or failed automatically.',
+          status: payout.status,
+          providerPayoutId: payout.providerPayoutId,
+        },
+        { status: 409 }
+      )
+    }
+
+    const reversal = await reversePayoutDebit({
+      payoutIntentId: payout.id,
+      currency: payout.currency,
+      amountMinor: toMinorUnits(Number(payout.amount), payout.currency),
+      reason: 'Cancelled by partner before the provider was called',
+    })
+
+    await db.payoutIntent.update({
+      where: { id: payout.id },
+      data: {
+        status: 'failed',
+        failureReason: 'Cancelled by partner before the provider was called',
+        completedAt: new Date(),
+        ambiguous: false,
+      },
+    })
+    await db.payoutTransaction.create({
+      data: {
+        payoutIntentId: payout.id,
+        status: 'failed',
+        note: `PAYOUT_CANCELLED | debit ${reversal.credited ? 'reversed' : 'already reversed'}`,
+      },
+    })
+
+    return NextResponse.json({
+      payoutId: payout.id,
+      reference: payout.reference,
+      status: 'failed',
+      cancelled: true,
+      debitReversed: reversal.credited,
+    })
+  } catch (error) {
+    console.error('Cancel payout error:', error)
+    return NextResponse.json({ error: 'Internal server error' }, { status: 500 })
+  }
+}

@@ -13,6 +13,7 @@ import {
 } from '@/lib/constants'
 import { fallbackSigningSecretsFromRow, webhookSecretFromRow } from '@/lib/application-auth'
 import { safeJsonObject } from '@/lib/json'
+import { reconcileProcessingPayouts } from '@/lib/payouts'
 
 async function handleSync(request: Request) {
   try {
@@ -145,12 +146,38 @@ async function handleSync(request: Request) {
       })
       .catch(() => null)
 
+    // ── Withdrawals ─────────────────────────────────────────────────────────
+    // The same worker drains non-terminal payouts. An ambiguous payout — one
+    // where the provider may or may not have moved money — is polled first,
+    // because that is the only row type in this system whose true state is
+    // unknown rather than merely unconfirmed.
+    let payouts: Awaited<ReturnType<typeof reconcileProcessingPayouts>> | null = null
+    try {
+      payouts = await reconcileProcessingPayouts({
+        limit: 12,
+        minAgeMs: 5_000,
+        minPollIntervalMs: 10_000,
+        budgetMs: 8_000,
+        maxAgeDays: reconcileMaxAgeDays(),
+      })
+    } catch (payoutErr) {
+      console.error('[sync-payments] payout sweep failed:', payoutErr)
+    }
+
     return NextResponse.json({
       success: true,
       polledCount: pendingPayments.length,
       maxAgeDays: reconcileMaxAgeDays(),
       strandedBeyondWindow,
       results: pollResults,
+      payouts: payouts
+        ? {
+            polledCount: payouts.polled,
+            transitioned: payouts.transitioned,
+            strandedBeyondWindow: payouts.strandedBeyondWindow,
+            results: payouts.details,
+          }
+        : null,
     })
   } catch (error: any) {
     console.error('sync-payments cron error:', error)

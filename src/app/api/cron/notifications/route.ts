@@ -14,6 +14,7 @@
  */
 
 import { NextResponse } from 'next/server'
+import { db } from '@/lib/db'
 import { getPendingNotifications } from '@/lib/data'
 import { verifyCronRequest } from '@/lib/qstash-verify'
 import {
@@ -21,6 +22,11 @@ import {
   recordNotificationDelivered,
   recordNotificationFailure,
 } from '@/lib/payments'
+import {
+  deliverQueuedPayoutNotification,
+  recordPayoutNotificationDelivered,
+  recordPayoutNotificationFailure,
+} from '@/lib/payouts'
 
 // Allow more time on serverless platforms (Vercel caps at 60s on Hobby).
 export const maxDuration = 60
@@ -30,10 +36,30 @@ export const dynamic = 'force-dynamic'
 
 type ProcessedResult = {
   id: string
+  kind: 'payment' | 'payout'
+  /** Payment intent id or payout intent id, depending on `kind`. */
   paymentIntentId: string
   status: 'delivered' | 'retrying' | 'exhausted'
   httpStatus?: number
   error?: string
+}
+
+/**
+ * Payout notifications due for delivery.
+ *
+ * A payout's partner webhook lives in its own table (`payout_notifications`)
+ * with the same columns and the same retry policy, and this worker drains both
+ * so an operator has one place to look and one schedule to trust.
+ */
+async function getDuePayoutNotifications() {
+  return db.payoutNotification.findMany({
+    where: {
+      status: { in: ['pending', 'failed_retrying'] },
+      nextRetryAt: { lte: new Date() },
+    },
+    orderBy: { nextRetryAt: 'asc' },
+    take: 100,
+  })
 }
 
 async function handleRetry(request: Request) {
@@ -79,6 +105,7 @@ async function handleRetry(request: Request) {
         delivered++
         results.push({
           id: row.id,
+          kind: 'payment',
           paymentIntentId: row.paymentIntentId,
           status: 'delivered',
           httpStatus: outcome.statusCode,
@@ -100,6 +127,7 @@ async function handleRetry(request: Request) {
 
       results.push({
         id: row.id,
+        kind: 'payment',
         paymentIntentId: row.paymentIntentId,
         status: exhausted ? 'exhausted' : 'retrying',
         httpStatus: outcome.statusCode,
@@ -107,10 +135,65 @@ async function handleRetry(request: Request) {
       })
     }
 
+    // ── Payout notifications ────────────────────────────────────────────────
+    // Same budget, same backoff, separate table. A withdrawal's completion
+    // webhook is at least as important as a deposit's: the partner has already
+    // had the money leave its wallet and needs to know it left.
+    let payoutDelivered = 0
+    if (Date.now() - startedAt < budgetMs) {
+      const duePayouts = await getDuePayoutNotifications()
+      for (const row of duePayouts) {
+        if (Date.now() - startedAt > budgetMs) break
+
+        const outcome = await deliverQueuedPayoutNotification({
+          id: row.id,
+          url: row.url,
+          payload: row.payload,
+          applicationId: row.applicationId,
+        })
+
+        if (outcome.success) {
+          await recordPayoutNotificationDelivered(
+            row.payoutIntentId,
+            outcome.statusCode ?? 200,
+            outcome.responseBody
+          )
+          payoutDelivered++
+          results.push({
+            id: row.id,
+            kind: 'payout',
+            paymentIntentId: row.payoutIntentId,
+            status: 'delivered',
+            httpStatus: outcome.statusCode,
+          })
+          continue
+        }
+
+        const isPermanent = typeof outcome.error === 'string' && outcome.error.includes('(permanent)')
+        await recordPayoutNotificationFailure(
+          row.payoutIntentId,
+          outcome.error || 'Unknown delivery error',
+          { permanent: isPermanent, statusCode: outcome.statusCode }
+        )
+
+        const attempt = (row.attemptCount ?? 0) + 1
+        const maxAttempts = row.maxAttempts ?? 5
+        results.push({
+          id: row.id,
+          kind: 'payout',
+          paymentIntentId: row.payoutIntentId,
+          status: isPermanent || attempt >= maxAttempts ? 'exhausted' : 'retrying',
+          httpStatus: outcome.statusCode,
+          error: outcome.error,
+        })
+      }
+    }
+
     return NextResponse.json({
       success: true,
       timestamp: new Date().toISOString(),
       dueCount: due.length,
+      payoutDeliveredCount: payoutDelivered,
       processedCount: results.length,
       deliveredCount: delivered,
       skippedCount: skippedForTime,

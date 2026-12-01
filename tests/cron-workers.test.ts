@@ -67,12 +67,17 @@ type NotificationsHarness = {
   failures: any[]
   dueRows: Row[]
   deliveredRows: any[]
+  /** Bookkeeping for payout notifications: attempts, deliveries, failures. */
+  payoutState: Row[]
 }
 
 function loadNotificationsWorker(options: {
   due?: Row[]
   outcome?: { success: boolean; statusCode?: number; error?: string; responseBody?: string }
   deliveryDelayMs?: number
+  /** Payout notifications due for delivery (the same worker drains them). */
+  duePayouts?: Row[]
+  payoutOutcome?: { success: boolean; statusCode?: number; error?: string; responseBody?: string }
 } = {}): NotificationsHarness {
   const delivered: any[] = []
   const failures: any[] = []
@@ -91,11 +96,41 @@ function loadNotificationsWorker(options: {
     },
   ]
 
+  // The worker reaches the payout notification table through the real `db`
+  // module, so those calls are answered by an in-memory stand-in seeded with
+  // whatever this test says is due.
+  const payoutRows = (options.duePayouts ?? []).map((row) => ({ ...row }))
+  const payoutState: Row[] = []
+  const dbStub = {
+    payoutNotification: {
+      async findMany() {
+        return payoutRows
+      },
+    },
+  }
+
   const route = loadTsModule<{ GET: NotificationsHarness['GET']; POST: NotificationsHarness['POST'] }>(
     'src/app/api/cron/notifications/route.ts',
     {
+      [srcPath('lib/db.ts')]: { db: dbStub },
+      '@/lib/db': { db: dbStub },
       '@/lib/data': {
         getPendingNotifications: async () => dueRows,
+      },
+      // The real payouts module imports the whole money path; here only the two
+      // delivery helpers the worker calls are needed, and their bookkeeping is
+      // recorded so a test can assert what was retried.
+      '@/lib/payouts': {
+        async deliverQueuedPayoutNotification(row: any) {
+          payoutState.push({ ...row, attempted: true })
+          return options.payoutOutcome ?? { success: true, statusCode: 200, responseBody: '{"ok":true}' }
+        },
+        async recordPayoutNotificationDelivered(payoutIntentId: string, statusCode: number, body?: string) {
+          payoutState.push({ payoutIntentId, statusCode, body, delivered: true })
+        },
+        async recordPayoutNotificationFailure(payoutIntentId: string, reason: string, opts: any) {
+          payoutState.push({ payoutIntentId, reason, opts, failed: true })
+        },
       },
       '@/lib/payments': {
         async deliverQueuedNotification(row: any) {
@@ -117,7 +152,7 @@ function loadNotificationsWorker(options: {
     }
   )
 
-  return { GET: route.GET, POST: route.POST, delivered, failures, dueRows, deliveredRows }
+  return { GET: route.GET, POST: route.POST, delivered, failures, dueRows, deliveredRows, payoutState }
 }
 
 test('cron(notifications): an unauthenticated call is refused and delivers nothing', async () => {
@@ -189,6 +224,96 @@ test('cron(notifications): POST is accepted too, so QStash and Vercel can both d
     const response = await worker.POST(cronRequest('/api/cron/notifications', { method: 'POST' }))
     assert.equal(response.status, 200)
     assert.equal(worker.delivered.length, 1)
+  })
+})
+
+test('cron(notifications): a due payout webhook is delivered by the same worker', async () => {
+  // A withdrawal's completion webhook is at least as important as a deposit's:
+  // the partner has already had money leave its wallet. It is retried on the
+  // same schedule, from its own table.
+  await withCronSecret(async () => {
+    const worker = loadNotificationsWorker({
+      due: [],
+      duePayouts: [
+        {
+          id: 'pnotif_1',
+          payoutIntentId: 'po_1',
+          applicationId: 'app_sacco',
+          url: 'https://sacco.najiki.test/api/webhooks/najiki',
+          payload: JSON.stringify({ direction: 'payout', reference: 'SACCO-OUT-1', status: 'success' }),
+          status: 'failed_retrying',
+          attemptCount: 1,
+          maxAttempts: 5,
+          nextRetryAt: new Date(Date.now() - 60_000),
+        },
+      ],
+    })
+
+    const response = await worker.GET(cronRequest('/api/cron/notifications'))
+    const json = (await response.json()) as any
+
+    assert.equal(response.status, 200)
+    assert.equal(json.payoutDeliveredCount, 1)
+    assert.equal(worker.payoutState.filter((row) => row.delivered).length, 1)
+    assert.equal(worker.payoutState.find((row) => row.delivered)!.payoutIntentId, 'po_1')
+  })
+})
+
+test('cron(notifications): a failed payout delivery is rescheduled, not dropped', async () => {
+  await withCronSecret(async () => {
+    const worker = loadNotificationsWorker({
+      due: [],
+      duePayouts: [
+        {
+          id: 'pnotif_2',
+          payoutIntentId: 'po_2',
+          applicationId: 'app_sacco',
+          url: 'https://sacco.najiki.test/api/webhooks/najiki',
+          payload: '{}',
+          status: 'pending',
+          attemptCount: 2,
+          maxAttempts: 5,
+          nextRetryAt: new Date(Date.now() - 60_000),
+        },
+      ],
+      payoutOutcome: { success: false, statusCode: 503, error: 'HTTP 503: upstream down' },
+    })
+
+    const response = await worker.GET(cronRequest('/api/cron/notifications'))
+    const json = (await response.json()) as any
+
+    assert.equal(response.status, 200)
+    const failed = worker.payoutState.find((row) => row.failed)
+    assert.ok(failed, 'the failure must be recorded so the backoff worker retries it')
+    assert.equal(failed!.payoutIntentId, 'po_2')
+    assert.equal(failed!.opts.permanent, false)
+    assert.equal(json.results.some((row: any) => row.kind === 'payout' && row.status === 'retrying'), true)
+  })
+})
+
+test('cron(notifications): a payout notification is never routed through the collection table', async () => {
+  await withCronSecret(async () => {
+    const worker = loadNotificationsWorker({
+      due: [],
+      duePayouts: [
+        {
+          id: 'pnotif_3',
+          payoutIntentId: 'po_3',
+          applicationId: 'app_sacco',
+          url: 'https://sacco.najiki.test/api/webhooks/najiki',
+          payload: '{}',
+          status: 'pending',
+          attemptCount: 0,
+          maxAttempts: 5,
+          nextRetryAt: new Date(),
+        },
+      ],
+    })
+
+    await worker.GET(cronRequest('/api/cron/notifications'))
+
+    assert.equal(worker.delivered.length, 0, 'no collection delivery may occur for a payout row')
+    assert.equal(worker.deliveredRows.length, 0, 'payout bookkeeping must not write to payment notifications')
   })
 })
 
