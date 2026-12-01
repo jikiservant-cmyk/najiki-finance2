@@ -57,6 +57,7 @@ credentials.
 | `npm run db:check` | Verify Prisma <-> Supabase PostgreSQL and Supabase Auth connectivity |
 | `npm run db:seed` | Seed demo data (`scripts/seed.ts` — never run in production) |
 | `npm run db:harden` | Enable RLS + revoke anon/authenticated grants, then verify |
+| `npm run ledger:backfill` | Dry-run: which settled collections have no ledger entry (add `--apply` to write) |
 | `npm run cron:setup` | Register the QStash schedules for the background workers |
 | `npm test` | Unit tests (Node's built-in runner) |
 | `npm run verify` | `typecheck` + `lint` + `test` — what CI runs |
@@ -211,6 +212,43 @@ refused (`422`/`409`) and recorded as `disputed` for an operator instead of
 settling. A late "success" for a withdrawal already marked failed is recorded as
 `disputed` with reason `LATE_SUCCESS_AFTER_FAILED` rather than silently crediting
 or debiting again.
+
+---
+
+## Backfilling the ledger
+
+`ledger_entries` is the immutable record behind every wallet balance, and it
+started empty. Payments that settled before the ledger existed therefore have a
+balance with no history behind it — which the withdrawal path treats as
+unbacked money.
+
+`npm run ledger:backfill` replays those settlements, but **not every `success`
+payment is tenant money**. SMS bundles and account activation resolve with
+platform credentials, are stamped `credentialSource: "platform-fee"`, and are
+deliberately excluded from the wallet credit in `completePayment`. They are
+platform revenue.
+
+A backfill that used "status = success" as its rule would have written
+**UGX 38,000** of platform revenue into tenant wallets, and money in a wallet is
+money a tenant can withdraw. So eligibility is not re-implemented in SQL; both
+the script and the live handler go through the same rule in
+`src/lib/ledger-backfill.ts`, which is covered by
+`tests/ledger-backfill.test.ts` (including an assertion that the fee-type list
+has not drifted from `constants.ts`).
+
+- `npx tsx scripts/backfill-ledger.ts` — dry run; prints eligible entries,
+  totals per tenant, and every platform-fee row it refuses with the reason
+- `npx tsx scripts/backfill-ledger.ts --apply` — writes the entries
+
+It is idempotent: it keys off the same `${paymentIntentId}:payment_in`
+idempotency value a live settlement writes, so a second run finds nothing.
+Running it after real traffic has started is safe for the same reason.
+
+Applied on 2026-12-01 to the `smartskoolz` project: 7 entries / UGX 13,000 for
+`kun-sac` (app `sacco`), producing a balance chain of
+1000 → 3000 → 5000 → 7000 → 9000 → 11000 → 13000, each entry tied to a real
+payment intent. Eleven platform-fee payments (UGX 38,000) were skipped. A
+re-run afterwards found 0 eligible rows.
 
 ---
 

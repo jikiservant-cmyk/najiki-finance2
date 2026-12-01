@@ -25,7 +25,8 @@
     "ledger:reconcile": "npx tsx scripts/reconcile-ledger.ts",
     "payments:repair": "npx tsx scripts/reconcile-payment.ts",
     "db:migrate-api-keys": "npx tsx scripts/migrate-api-keys.ts",
-    "data:retention": "npx tsx scripts/apply-retention.ts"
+    "data:retention": "npx tsx scripts/apply-retention.ts",
+    "ledger:backfill": "npx tsx scripts/backfill-ledger.ts"
   },
   "dependencies": {
     "@hookform/resolvers": "^5.1.1",
