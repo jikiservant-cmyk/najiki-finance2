@@ -35,8 +35,12 @@ import { selectStaleDispatches, DEFAULT_DISPATCH_STALE_MS } from '@/lib/notifica
  * The shape a stale-dispatch row is handled as. Declared here because the
  * checked-in Prisma client is only partially typed, so `findMany` results do not
  * always infer; naming the fields keeps the sweep honest about what it touches.
+ *
+ * The parent id is generic on purpose: `internal_notifications` carries
+ * `paymentIntentId` and `payout_notifications` carries `payoutIntentId`, and
+ * declaring both on one interface made neither table's row assignable.
  */
-interface StaleDispatchRow {
+interface StaleDispatchBase {
   id: string
   url: string
   payload: string
@@ -46,7 +50,13 @@ interface StaleDispatchRow {
   createdAt: Date
   attemptCount: number
   maxAttempts: number
+}
+
+interface StalePaymentDispatch extends StaleDispatchBase {
   paymentIntentId: string
+}
+
+interface StalePayoutDispatch extends StaleDispatchBase {
   payoutIntentId: string
 }
 
@@ -108,7 +118,11 @@ async function getStaleDispatchedPaymentNotifications() {
     orderBy: { lastAttemptAt: 'asc' },
     take: 25,
   })
-  return selectStaleDispatches<StaleDispatchRow>(candidates as StaleDispatchRow[], new Date(), staleMs)
+  return selectStaleDispatches<StalePaymentDispatch>(
+    candidates as unknown as StalePaymentDispatch[],
+    new Date(),
+    staleMs
+  )
 }
 
 async function getStaleDispatchedPayoutNotifications() {
@@ -119,7 +133,11 @@ async function getStaleDispatchedPayoutNotifications() {
     orderBy: { lastAttemptAt: 'asc' },
     take: 25,
   })
-  return selectStaleDispatches<StaleDispatchRow>(candidates as StaleDispatchRow[], new Date(), staleMs)
+  return selectStaleDispatches<StalePayoutDispatch>(
+    candidates as unknown as StalePayoutDispatch[],
+    new Date(),
+    staleMs
+  )
 }
 
 async function handleRetry(request: Request) {
