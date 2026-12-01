@@ -1026,6 +1026,27 @@ export async function reconcileSinglePayoutById(
         transitioned: false,
       }
     }
+    // `processPayout` refuses a tenant payout whose credentials are not the
+    // tenant's own; this poll must hold the same line. Without it, a tenant
+    // payout with no credentials in Setup would be looked up on the PLATFORM
+    // account, and a same-reference collision there would confirm a tenant
+    // payout the platform never sent — settling an unbacked payout against
+    // the platform's money. Returning without touching the status leaves the
+    // row for a human instead, which is the safe answer for unknown money.
+    if (resolved.source !== 'tenant') {
+      console.warn(
+        `[payouts] Refusing to reconcile ${payout.reference} against platform credentials: ` +
+          `tenant="${payout.tenant?.code ?? payout.tenantId}" source=${resolved.source}`
+      )
+      return {
+        payoutIntentId: payout.id,
+        reference: payout.reference,
+        status: payout.status,
+        failureReason: payout.failureReason,
+        transitioned: false,
+        providerFailureReason: `RECONCILE_CREDENTIALS_NOT_OWNED: source=${resolved.source}`,
+      }
+    }
     customCredentials = resolved.credentials
   }
 
