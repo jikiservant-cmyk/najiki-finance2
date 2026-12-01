@@ -593,6 +593,56 @@ export async function settlePayoutFailure(input: {
 }
 
 /**
+ * Record the outcome of a re-delivery against ONE payout notification row.
+ *
+ * Same reason as `recordNotificationRowOutcome` on the payment side: the
+ * intent-wide recorders only move `pending` / `failed_retrying`, so a sweep that
+ * re-sends a `dispatched` row would deliver the webhook and then leave the row
+ * exactly as it was — re-sent on every tick, forever.
+ */
+export async function recordPayoutNotificationRowOutcome(
+  notificationId: string,
+  outcome: { delivered: true; statusCode: number; responseBody?: string | null }
+  | { delivered: false; reason: string; statusCode?: number; permanent?: boolean }
+): Promise<void> {
+  const row = await db.payoutNotification.findUnique({
+    where: { id: notificationId },
+    select: { id: true, attemptCount: true, maxAttempts: true },
+  })
+  if (!row) return
+
+  if (outcome.delivered) {
+    await db.payoutNotification.update({
+      where: { id: notificationId },
+      data: {
+        status: 'delivered',
+        lastAttemptAt: new Date(),
+        lastResponseStatus: outcome.statusCode,
+        lastResponseBody: outcome.responseBody ? outcome.responseBody.slice(0, 2000) : null,
+        nextRetryAt: null,
+      },
+    })
+    return
+  }
+
+  const nextAttempt = (row.attemptCount ?? 0) + 1
+  const maxAttempts = row.maxAttempts ?? 5
+  const exhausted = isExhausted(nextAttempt, maxAttempts, outcome.permanent === true)
+
+  await db.payoutNotification.update({
+    where: { id: notificationId },
+    data: {
+      attemptCount: nextAttempt,
+      status: exhausted ? 'failed_exhausted' : 'failed_retrying',
+      lastAttemptAt: new Date(),
+      lastResponseBody: outcome.reason.slice(0, 2000),
+      ...(outcome.statusCode !== undefined ? { lastResponseStatus: outcome.statusCode } : {}),
+      nextRetryAt: exhausted ? null : computeNextRetryAt(nextAttempt),
+    },
+  })
+}
+
+/**
  * Settle a payout the provider confirmed as successful.
  *
  * Nothing moves in the wallet — the debit was committed at initiation — so this

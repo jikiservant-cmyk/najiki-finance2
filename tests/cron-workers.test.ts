@@ -69,6 +69,8 @@ type NotificationsHarness = {
   deliveredRows: any[]
   /** Bookkeeping for payout notifications: attempts, deliveries, failures. */
   payoutState: Row[]
+  /** Per-row settlement calls made by the stale-dispatch sweep. */
+  rowOutcomes: any[]
 }
 
 function loadNotificationsWorker(options: {
@@ -78,6 +80,11 @@ function loadNotificationsWorker(options: {
   /** Payout notifications due for delivery (the same worker drains them). */
   duePayouts?: Row[]
   payoutOutcome?: { success: boolean; statusCode?: number; error?: string; responseBody?: string }
+  /** Rows stuck in `dispatched` that the recovery sweep should pick up. */
+  staleDispatched?: Row[]
+  staleDispatchedPayouts?: Row[]
+  /** Recorded per-row settlement calls, so a test can assert the loop closes. */
+  rowOutcomes?: any[]
 } = {}): NotificationsHarness {
   const delivered: any[] = []
   const failures: any[] = []
@@ -101,10 +108,45 @@ function loadNotificationsWorker(options: {
   // whatever this test says is due.
   const payoutRows = (options.duePayouts ?? []).map((row) => ({ ...row }))
   const payoutState: Row[] = []
+
+  // Rows the stale-dispatch sweep should find. Empty by default so the existing
+  // tests exercise the due-row path with no extra deliveries, and a test can
+  // seed `staleDispatched` to prove the recovery path.
+  const stalePaymentRows = (options.staleDispatched ?? []).map((row) => ({ ...row }))
+  const stalePayoutRows = (options.staleDispatchedPayouts ?? []).map((row) => ({ ...row }))
+  const rowOutcomes: any[] = []
+
   const dbStub = {
     payoutNotification: {
-      async findMany() {
+      // The worker now asks this table two different questions: "what is due"
+      // (pending / failed_retrying) and "what was handed to QStash and went
+      // quiet" (dispatched). Answer by status, or the sweep would re-deliver
+      // rows that are already being retried normally.
+      async findMany(args: any = {}) {
+        const status = args?.where?.status
+        if (status === 'dispatched') return stalePayoutRows
         return payoutRows
+      },
+      async findUnique(args: any = {}) {
+        return stalePayoutRows.find((row) => row.id === args?.where?.id) ?? null
+      },
+      async update(args: any = {}) {
+        rowOutcomes.push({ table: 'payoutNotification', ...args })
+        return args?.data ?? null
+      },
+    },
+    internalNotification: {
+      async findMany(args: any = {}) {
+        const status = args?.where?.status
+        if (status === 'dispatched') return stalePaymentRows
+        return []
+      },
+      async findUnique(args: any = {}) {
+        return stalePaymentRows.find((row) => row.id === args?.where?.id) ?? null
+      },
+      async update(args: any = {}) {
+        rowOutcomes.push({ table: 'internalNotification', ...args })
+        return args?.data ?? null
       },
     },
   }
@@ -131,6 +173,9 @@ function loadNotificationsWorker(options: {
         async recordPayoutNotificationFailure(payoutIntentId: string, reason: string, opts: any) {
           payoutState.push({ payoutIntentId, reason, opts, failed: true })
         },
+        async recordPayoutNotificationRowOutcome(notificationId: string, outcome: any) {
+          rowOutcomes.push({ table: 'payoutNotification', id: notificationId, outcome })
+        },
       },
       '@/lib/payments': {
         async deliverQueuedNotification(row: any) {
@@ -148,11 +193,14 @@ function loadNotificationsWorker(options: {
         async recordNotificationFailure(paymentIntentId: string, reason: string, opts: any) {
           failures.push({ paymentIntentId, reason, opts })
         },
+        async recordNotificationRowOutcome(notificationId: string, outcome: any) {
+          rowOutcomes.push({ table: 'internalNotification', id: notificationId, outcome })
+        },
       },
     }
   )
 
-  return { GET: route.GET, POST: route.POST, delivered, failures, dueRows, deliveredRows, payoutState }
+  return { GET: route.GET, POST: route.POST, delivered, failures, dueRows, deliveredRows, payoutState, rowOutcomes }
 }
 
 test('cron(notifications): an unauthenticated call is refused and delivers nothing', async () => {
@@ -753,4 +801,122 @@ test('cron(retention): the retention sweep is authenticated', async () => {
     const response = await route.GET(cronRequest('/api/cron/retention'))
     assert.equal(response.status, 200)
   })
+})
+
+// ── Stale-dispatch recovery ────────────────────────────────────────────────
+//
+// A webhook handed to QStash is marked `dispatched`. `getPendingNotifications()`
+// only selects `pending` / `failed_retrying`, so if QStash then gives up nothing
+// ever looks at that row again — the partner is never told. Three such rows sat
+// on the live SACCO application for up to nineteen days.
+//
+// These tests prove the worker now closes that loop, and that it still closes it
+// exactly once.
+
+const staleDispatchRow = (overrides: Row = {}): Row => ({
+  id: 'notif_stale_1',
+  paymentIntentId: 'pi_stale_1',
+  applicationId: 'app_sacco',
+  url: 'https://kunitydev.netlify.app/api/webhooks/najiki',
+  payload: JSON.stringify({ reference: 'SACCO-DEP-STALE', status: 'failed' }),
+  status: 'dispatched',
+  attemptCount: 0,
+  maxAttempts: 5,
+  nextRetryAt: null,
+  lastAttemptAt: new Date(Date.now() - 19 * 24 * 60 * 60 * 1000),
+  createdAt: new Date(Date.now() - 19 * 24 * 60 * 60 * 1000),
+  ...overrides,
+})
+
+test('cron(notifications): an abandoned dispatch is re-delivered and settled', async () => {
+  const worker = loadNotificationsWorker({
+    due: [], // nothing normally due — the recovery path is the only work
+    staleDispatched: [staleDispatchRow()],
+  })
+
+  const response = await withCronSecret(() => worker.GET(cronRequest('/api/cron/notifications')))
+  const body = await response.json()
+
+  assert.equal(response.status, 200)
+  assert.equal(body.recoveredDispatchCount, 1, 'the abandoned row must be recovered')
+  assert.equal(worker.delivered.length, 1, 'it must actually be delivered')
+  assert.equal(worker.delivered[0].id, 'notif_stale_1')
+
+  const settled = worker.rowOutcomes.find((o) => o.id === 'notif_stale_1')
+  assert.ok(settled, 'the row must be settled, or the sweep re-sends it forever')
+  assert.equal(settled.outcome.delivered, true)
+})
+
+test('cron(notifications): a recovery that fails is rescheduled, not left dispatched', async () => {
+  const worker = loadNotificationsWorker({
+    due: [],
+    staleDispatched: [staleDispatchRow()],
+    outcome: { success: false, statusCode: 503, error: 'HTTP 503: upstream down' },
+  })
+
+  await withCronSecret(() => worker.GET(cronRequest('/api/cron/notifications')))
+
+  const settled = worker.rowOutcomes.find((o) => o.id === 'notif_stale_1')
+  assert.ok(settled, 'a failed recovery must still record its outcome')
+  assert.equal(settled.outcome.delivered, false)
+  assert.equal(settled.outcome.permanent, false, '503 is transient, so it must retry')
+})
+
+test('cron(notifications): a 4xx recovery is marked permanent', async () => {
+  const worker = loadNotificationsWorker({
+    due: [],
+    staleDispatched: [staleDispatchRow()],
+    outcome: { success: false, statusCode: 401, error: 'HTTP 401: {"error":"Invalid signature"} (permanent)' },
+  })
+
+  await withCronSecret(() => worker.GET(cronRequest('/api/cron/notifications')))
+
+  const settled = worker.rowOutcomes.find((o) => o.id === 'notif_stale_1')
+  assert.equal(settled.outcome.permanent, true, 'retrying a 401 forever helps nobody')
+})
+
+test('cron(notifications): an abandoned PAYOUT dispatch is recovered too', async () => {
+  const worker = loadNotificationsWorker({
+    due: [],
+    staleDispatchedPayouts: [
+      {
+        id: 'pnotif_stale_1',
+        payoutIntentId: 'po_stale_1',
+        applicationId: 'app_sacco',
+        url: 'https://kunitydev.netlify.app/api/webhooks/najiki',
+        payload: JSON.stringify({ direction: 'payout', status: 'success' }),
+        status: 'dispatched',
+        attemptCount: 0,
+        maxAttempts: 5,
+        nextRetryAt: null,
+        lastAttemptAt: new Date(Date.now() - 60 * 60 * 1000),
+        createdAt: new Date(Date.now() - 60 * 60 * 1000),
+      },
+    ],
+  })
+
+  const response = await withCronSecret(() => worker.GET(cronRequest('/api/cron/notifications')))
+  const body = await response.json()
+
+  assert.equal(body.recoveredDispatchCount, 1)
+  assert.equal(worker.payoutState.filter((row) => row.attempted).length, 1)
+
+  const settled = worker.rowOutcomes.find((o) => o.id === 'pnotif_stale_1')
+  assert.ok(settled, 'the payout row must be settled too')
+  assert.equal(settled.outcome.delivered, true)
+})
+
+test('cron(notifications): a fresh dispatch is left alone so QStash can finish', async () => {
+  // Two minutes old: plausibly still inside QStash's retry budget. Sweeping it
+  // would deliver the same withdrawal webhook twice.
+  const worker = loadNotificationsWorker({
+    due: [],
+    staleDispatched: [staleDispatchRow({ lastAttemptAt: new Date(Date.now() - 2 * 60 * 1000) })],
+  })
+
+  const response = await withCronSecret(() => worker.GET(cronRequest('/api/cron/notifications')))
+  const body = await response.json()
+
+  assert.equal(body.recoveredDispatchCount, 0)
+  assert.equal(worker.delivered.length, 0, 'never double-deliver an in-flight dispatch')
 })
