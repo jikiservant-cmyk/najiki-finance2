@@ -22,6 +22,7 @@ import { loadTsModule, srcPath } from './helpers/ts-load.ts'
 const REPO = path.resolve(import.meta.dirname, '..')
 const read = (relative: string) => fs.readFileSync(path.join(REPO, relative), 'utf8')
 
+const LIVEPAY_BASE = 'https://livepay.test'
 const PLATFORM_KEY = 'PLATFORM-API-KEY-aaaaaaaaaaaaaaaaaaaa'
 const PLATFORM_ACCOUNT = '999000111'
 const TENANT_KEY = 'TENANT-API-KEY-bbbbbbbbbbbbbbbbbbbb'
@@ -106,6 +107,18 @@ function harness(options: { platformEnvPresent?: boolean } = {}) {
   const originalFetch = globalThis.fetch
   globalThis.fetch = (async (input: any, init: any = {}) => {
     const url = typeof input === 'string' ? input : input?.url ?? String(input)
+
+    // `sent` means "what LivePay saw". The route also talks to the rate limiter,
+    // and under CI that limiter is configured with placeholder Upstash
+    // credentials — so a real HTTP call to a host that is not the provider turns
+    // up here. Recording it would put a non-LivePay URL into a list the tests
+    // search by URL, and the assertion would silently inspect the wrong request.
+    // Answer it with something unusable so the limiter takes its documented
+    // in-memory fallback, and keep it out of the wire log.
+    if (!url.startsWith(LIVEPAY_BASE)) {
+      return new Response('[]', { status: 200, headers: { 'content-type': 'application/json' } })
+    }
+
     const headers: Record<string, string> = {}
     for (const [k, v] of Object.entries(init?.headers ?? {})) headers[String(k).toLowerCase()] = String(v)
     let body: any = null
