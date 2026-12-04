@@ -25,6 +25,7 @@ import { resolveTenantOrPlatformCredentials } from '@/lib/tenant-credentials'
 import { resolveTenantForApplication } from '@/lib/tenant-resolution'
 import { isPlatformFeeType, appRequiresTenantCredentials } from '@/lib/constants'
 import { checkRateLimit, clientIdentifier } from '@/lib/rate-limit'
+import { readJsonWithLimit } from '@/lib/request-body'
 import { findApplicationByApiKey } from '@/lib/application-auth'
 import { presentPaymentFailure } from '@/lib/payment-errors'
 
@@ -40,6 +41,13 @@ function rateLimitResponse(decision: { status: number; message: string; retryAft
   if (decision.retryAfter) headers['Retry-After'] = decision.retryAfter
   return NextResponse.json({ error: decision.message }, { status: decision.status, headers })
 }
+
+/**
+ * Ceiling on a deposit request body, applied while reading rather than after
+ * parsing. Kept identical to the payout limit: both routes create money and
+ * there is no honest deposit larger than this.
+ */
+const MAX_PAYMENT_BODY_BYTES = 32 * 1024
 
 export function paymentCorsHeaders(request: Request) {
   const origin = request.headers.get('origin') || request.headers.get('referer') || ''
@@ -130,12 +138,19 @@ export async function handleCreatePaymentIntent(request: Request) {
     const keyDecision = await checkRateLimit('payments-key', apiKey, { tokens: 20, window: '1 m', timeoutMs: 3000 })
     if (!keyDecision.ok) return rateLimitResponse(keyDecision)
 
-    let rawBody: any
-    try {
-      rawBody = await request.json()
-    } catch {
+    // Read with the cap applied DURING the read — `request.json()` buffers the
+    // whole payload first, and a chunked request omits Content-Length. Same
+    // limit and same reasoning as the payout handler: this route creates money,
+    // so it must not be the one that a large body can knock over. See
+    // MAX_PAYMENT_BODY_BYTES.
+    const parsedBody = await readJsonWithLimit(request, MAX_PAYMENT_BODY_BYTES)
+    if (!parsedBody.ok) {
+      if (parsedBody.reason === 'too-large') {
+        return NextResponse.json({ error: 'Payload too large' }, { status: 413 })
+      }
       return NextResponse.json({ error: 'Invalid JSON body' }, { status: 400 })
     }
+    const rawBody: any = parsedBody.data
 
     const normalised = normaliseBody(rawBody)
     const validatedBody = CreatePaymentRequestSchema.parse(normalised)

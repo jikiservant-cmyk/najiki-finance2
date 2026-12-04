@@ -9,6 +9,37 @@ import { MAX_MAJOR_AMOUNT, normalizeCurrency } from "./money";
 // keeps payment_intents free of garbage data from a malformed request.
 // ============================================================================
 
+/**
+ * Client-supplied passthrough metadata.
+ *
+ * Bounded rather than `z.record(z.string(), z.unknown())`. The field is opaque to
+ * this service — it is stored and echoed back — so an unbounded object here is a
+ * storage and response-size surface, and it is the field that defeats a body cap
+ * sized for real payloads. Limits are generous: 20 keys of 64 characters, values
+ * capped by serialised length. A partner that needs more is storing records, not
+ * metadata, and should keep them on its own side.
+ */
+const MAX_METADATA_KEYS = 20
+const MAX_METADATA_VALUE_BYTES = 2048
+const MAX_METADATA_TOTAL_BYTES = 4096
+
+const MetadataSchema = z
+  .record(z.string().max(64), z.unknown())
+  .refine((value) => Object.keys(value).length <= MAX_METADATA_KEYS, {
+    message: `metadata may hold at most ${MAX_METADATA_KEYS} keys`,
+  })
+  .refine(
+    (value) => {
+      try {
+        return Buffer.byteLength(JSON.stringify(value), 'utf8') <= MAX_METADATA_TOTAL_BYTES
+      } catch {
+        // Non-serialisable values are rejected here rather than exploding later.
+        return false
+      }
+    },
+    { message: `metadata may not exceed ${MAX_METADATA_TOTAL_BYTES} bytes when serialised` }
+  )
+
 export const CreatePaymentRequestSchema = z.object({
   // Which app is asking. Resolved against the `applications` table -
   // if it doesn't match an active row there, reject with 400, not 500.
@@ -61,7 +92,7 @@ export const CreatePaymentRequestSchema = z.object({
 
   // Opaque passthrough. Payment Service never reads these keys, just
   // stores and echoes them back in the completion notification.
-  metadata: z.record(z.string(), z.unknown()).optional().default({}),
+  metadata: MetadataSchema.optional().default({}),
 });
 
 export type CreatePaymentRequest = z.infer<typeof CreatePaymentRequestSchema>;
@@ -117,7 +148,7 @@ export const InternalNotificationPayloadSchema = z.object({
   amount: z.number().positive(),
   currency: z.string().length(3),
   externalEntityId: z.string().nullable(),
-  metadata: z.record(z.string(), z.unknown()),
+  metadata: MetadataSchema,
   providerPaymentId: z.string().nullable(),
   failureReason: z.string().nullable(),
 });
@@ -173,7 +204,7 @@ export const CreatePayoutRequestSchema = z.object({
 
   description: z.string().min(1).max(200).optional(),
 
-  metadata: z.record(z.string(), z.unknown()).optional().default({}),
+  metadata: MetadataSchema.optional().default({}),
 });
 
 export type CreatePayoutRequest = z.infer<typeof CreatePayoutRequestSchema>;

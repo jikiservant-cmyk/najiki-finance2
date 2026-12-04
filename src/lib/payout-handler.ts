@@ -31,6 +31,7 @@ import { toMinorUnits, minorUnitsToDecimalString } from '@/lib/money'
 import { safeJsonObject } from '@/lib/json'
 import { checkPayoutPhone, resolvePayoutTenant } from '@/lib/payout-security'
 import { recordPayoutRejection } from '@/lib/payout-rejections'
+import { readJsonWithLimit } from '@/lib/request-body'
 import {
   decidePayoutBalance,
   isTerminalPayoutStatus,
@@ -61,8 +62,14 @@ function generatePayoutReference(appCode: string): string {
   return `${appCode.slice(0, 6).toUpperCase()}-OUT-${time}-${rand}`.slice(0, 30)
 }
 
-function rateLimitResponse(decision: { status: number; message: string; retryAfter?: string }) {
-  const headers: Record<string, string> = {}
+/**
+ * Ceiling on a payout request body. Applied while reading, before parsing, so a
+ * chunked request with no Content-Length is bounded too. Shared with the
+ * deposit handler by intent: both create money, so both deserve the same limit.
+ */
+const MAX_PAYOUT_BODY_BYTES = 32 * 1024
+
+function rateLimitResponse(decision: { status: number; message: string; retryAfter?: string }) {  const headers: Record<string, string> = {}
   if (decision.retryAfter) headers['Retry-After'] = decision.retryAfter
   return NextResponse.json({ error: decision.message }, { status: decision.status, headers })
 }
@@ -121,12 +128,23 @@ export async function handleCreatePayout(request: Request) {
     const keyDecision = await checkRateLimit('payouts-key', apiKey, { tokens: 10, window: '1 m', timeoutMs: 3000 })
     if (!keyDecision.ok) return rateLimitResponse(keyDecision)
 
-    let rawBody: any
-    try {
-      rawBody = await request.json()
-    } catch {
+    // ── Body read with a cap applied DURING the read ─────────────────────────
+    //
+    // `request.json()` buffers the whole payload before any validation runs, so
+    // a caller holding a valid key could force an arbitrarily large allocation on
+    // the one endpoint class that must not fall over. `metadata` has no size
+    // bound of its own, so schema validation cannot catch this either — the cap
+    // has to come before the parse. 32 KB is far above any real payout (the
+    // largest legitimate body is a phone number, a reference and a small
+    // metadata object) and far below anything that threatens the function.
+    const parsedBody = await readJsonWithLimit(request, MAX_PAYOUT_BODY_BYTES)
+    if (!parsedBody.ok) {
+      if (parsedBody.reason === 'too-large') {
+        return NextResponse.json({ error: 'Payload too large' }, { status: 413 })
+      }
       return NextResponse.json({ error: 'Invalid JSON body' }, { status: 400 })
     }
+    const rawBody: any = parsedBody.data
 
     const normalised = normaliseBody(rawBody)
     const validatedBody = CreatePayoutRequestSchema.parse(normalised)

@@ -22,6 +22,8 @@
 
 import { NextResponse } from 'next/server'
 import { randomBytes } from 'crypto'
+import { readJsonWithLimit } from '@/lib/request-body'
+import { checkRateLimit } from '@/lib/rate-limit'
 import { db } from '@/lib/db'
 import { requireSuperAdmin } from '@/lib/auth'
 import {
@@ -48,6 +50,13 @@ export const dynamic = 'force-dynamic'
  *   • a tenant reference can never collide with it.
  * Whole thing stays inside LivePay's 30-character reference limit.
  */
+/**
+ * Ceiling on a withdrawal request body. The whole document is three fields; 32 KB
+ * is generous by two orders of magnitude and still bounds what the function must
+ * buffer before it can validate anything.
+ */
+const MAX_WITHDRAW_BODY_BYTES = 32 * 1024
+
 function generatePlatformReference(): string {
   const stamp = Date.now().toString(16).slice(-8)
   const noise = randomBytes(5).toString('hex')
@@ -58,12 +67,14 @@ export async function POST(request: Request) {
   try {
     await requireSuperAdmin()
 
-    let body: any
-    try {
-      body = await request.json()
-    } catch {
+    const parsedBody = await readJsonWithLimit(request, MAX_WITHDRAW_BODY_BYTES)
+    if (!parsedBody.ok) {
+      if (parsedBody.reason === 'too-large') {
+        return NextResponse.json({ error: 'Payload too large' }, { status: 413 })
+      }
       return NextResponse.json({ error: 'Invalid JSON body' }, { status: 400 })
     }
+    const body: any = parsedBody.data
 
     // ── Validate the destination before touching anything ───────────────────
     const phoneCheck = checkPayoutPhone(body.phoneNumber)
@@ -187,6 +198,39 @@ export async function POST(request: Request) {
       credentialSource: 'platform',
       requestedCurrency: currency,
       note: typeof body.description === 'string' ? body.description.slice(0, 200) : undefined,
+    }
+
+    // ── Serialise the check-then-send window ────────────────────────────────
+    //
+    // Placed here, not earlier, on purpose. Everything above this line is
+    // validation, credential lookup or a read-only balance check — none of it can
+    // move money, and charging a token for it would let a malformed request lock
+    // out a real withdrawal for a minute. This is the last instruction before the
+    // first durable write, so exactly the requests that are about to commit are
+    // the ones that consume the budget.
+    //
+    // Why a limit of ONE per minute: the balance was read a few lines up, and the
+    // reference is minted per request, so LivePay's idempotency key cannot
+    // deduplicate two in-flight withdrawals. Two concurrent requests both read
+    // the same balance and both pass the check, paying out twice against money the
+    // account may not hold. With a single slot, the second request is refused at
+    // the gate before it can create a row or call the provider — the race stops
+    // existing rather than merely becoming rare.
+    //
+    // Honest about the guarantee: with Redis configured (the supported production
+    // configuration) the limiter is atomic across instances and this is a hard
+    // barrier. On the in-memory fallback the bucket is per-instance, so two
+    // requests landing on different serverless instances could still both pass —
+    // there it is a strong mitigation, not a proof. Set ENFORCE_REDIS_RATELIMIT=true
+    // in production if platform withdrawals must be strictly serialised.
+    //
+    // The UI already disables the button while submitting (finance/page.tsx), so
+    // reaching this race at all needs two tabs, two operators, or a direct call.
+    const withdrawDecision = await checkRateLimit('platform-withdraw', 'dashboard', { tokens: 1, window: '1 m' })
+    if (!withdrawDecision.ok) {
+      const headers: Record<string, string> = {}
+      if (withdrawDecision.retryAfter) headers['Retry-After'] = withdrawDecision.retryAfter
+      return NextResponse.json({ error: withdrawDecision.message }, { status: withdrawDecision.status, headers })
     }
 
     const payoutIntent = await db.payoutIntent.create({

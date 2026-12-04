@@ -423,3 +423,54 @@ test('a non-integer or non-positive amount is refused before it reaches the gate
   assert.match(read('src/lib/providers/livepay.ts'), /Math\.round\(Number\(params\.amount\)\)/)
   assert.ok(policy.length > 0)
 })
+
+// ── The double-withdraw race ───────────────────────────────────────────────
+//
+// Two concurrent withdrawals both read the same provider balance and both pass
+// the check, because the reference is minted per request and so the provider's
+// idempotency key cannot deduplicate them. The gate before `payoutIntent.create`
+// admits ONE per minute. This proves it blocks, rather than trusting it does.
+
+test('a second withdrawal in the same minute is refused before it creates a row or pays', async () => {
+  const h = harness()
+  try {
+    const first = await h.POST(withdraw({ amount: 5000, phoneNumber: '0772123456', currency: 'UGX' }))
+    assert.equal(first.status, 200, `the first withdrawal must succeed, got ${first.status}`)
+
+    const rowsAfterFirst = h.db.rows.payoutIntent.length
+    const callsAfterFirst = h.sent.filter((s) => !/balance/i.test(s.url)).length
+
+    const second = await h.POST(withdraw({ amount: 5000, phoneNumber: '0772123456', currency: 'UGX' }))
+    assert.equal(second.status, 429, 'the second withdrawal in the same minute must be refused')
+
+    assert.equal(
+      h.db.rows.payoutIntent.length,
+      rowsAfterFirst,
+      'a refused withdrawal must not create a second payout row'
+    )
+    assert.equal(
+      h.sent.filter((s) => !/balance/i.test(s.url)).length,
+      callsAfterFirst,
+      'a refused withdrawal must not reach the provider'
+    )
+  } finally {
+    h.restore()
+  }
+})
+
+test('an invalid withdrawal does not consume the minute — a real one still goes through', async () => {
+  const h = harness()
+  try {
+    // Three malformed requests are rejected by validation, which happens before
+    // the gate. Charging them would lock the operator out for a minute.
+    for (const bad of [{ amount: 0 }, { amount: -5 }, { amount: 5000, phoneNumber: 'nope' }]) {
+      const rejected = await h.POST(withdraw({ phoneNumber: '0772123456', currency: 'UGX', ...bad }))
+      assert.equal(rejected.status, 400, `expected 400 for ${JSON.stringify(bad)}, got ${rejected.status}`)
+    }
+
+    const good = await h.POST(withdraw({ amount: 5000, phoneNumber: '0772123456', currency: 'UGX' }))
+    assert.equal(good.status, 200, 'a valid withdrawal after invalid attempts must still be allowed')
+  } finally {
+    h.restore()
+  }
+})
