@@ -203,7 +203,7 @@ export default function MessagingDashboard() {
     >
 
         {error && (
-          <div className="px-6 md:px-16 lg:px-24 mb-4">
+          <div className="mb-4">
             <div className="p-4 rounded-xl border border-amber-500/30 bg-amber-500/10 text-amber-200 text-xs font-mono flex items-center justify-between">
               <span>{error === 'Unauthorized' ? 'Authentication required. Please sign in to view live messaging stats.' : error}</span>
               <button onClick={refresh} className="px-3 py-1 bg-amber-500/20 hover:bg-amber-500/30 rounded border border-amber-500/40 text-amber-200 transition-colors">
@@ -214,7 +214,7 @@ export default function MessagingDashboard() {
         )}
 
         {loading ? (
-          <div className="px-6 md:px-16 lg:px-24 py-8 grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-4">
+          <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-4">
             {Array.from({ length: 6 }).map((_, i) => (
               <motion.div key={i} initial={{ opacity: 0 }} animate={{ opacity: 1 }} transition={{ delay: i * 0.1 }} className="p-6 bg-card border border-border/50 rounded-xl animate-pulse">
                 <div className="h-3 bg-foreground/10 w-20 mb-2 rounded" />
@@ -223,7 +223,7 @@ export default function MessagingDashboard() {
             ))}
           </div>
         ) : (
-          <div className="px-6 md:px-16 lg:px-24 py-4 space-y-6">
+          <div className="space-y-4">
             <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-4 scene-3d">
               {[
                 { label: 'Total Requests', value: (safeData.totalSent ?? 0).toLocaleString(), sub: 'All SMS states', accent: '#38bdf8', delay: 1.6 },

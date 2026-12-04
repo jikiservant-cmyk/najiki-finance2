@@ -183,3 +183,76 @@ test('the shell honours prefers-reduced-motion', () => {
     'decorative motion must be suppressible — see the a11y note in the component header'
   )
 })
+
+// ── No page re-declares a card vocabulary ───────────────────────────────────
+//
+// `/finance` had invented a second card style — `border-foreground/10
+// bg-card/60`, square, used seven times — inside a shell whose cards are
+// `bg-card border border-border/50 rounded-xl`. Soft frame, hard-edged
+// internals: the page read as a different product even after it was moved onto
+// the shared shell.
+//
+// These assertions are about the *tokens*, because that is what drifted. A page
+// is free to lay its content out however it needs; it is not free to invent a
+// third card or a fourth heading label.
+
+test('no page re-declares a card style outside Panel', () => {
+  const offenders: string[] = []
+
+  for (const name of PAGES) {
+    const src = pageSource(name)
+    // The square variant that drifted on /finance.
+    if (src.includes('bg-card/60')) offenders.push(`${name}: bg-card/60`)
+    // A bordered surface that is not the shared Panel.
+    const squareBorder = /className="[^"]*border border-foreground\/10[^"]*"/
+    if (squareBorder.test(src)) offenders.push(`${name}: border-foreground/10 box`)
+  }
+
+  assert.deepEqual(offenders, [], `cards must come from Panel: ${offenders.join(', ')}`)
+})
+
+test('no page double-applies the shell gutters', () => {
+  // PageShell already wraps content in `px-6 md:px-16 lg:px-24`. A page that
+  // repeats it on an inner div gets doubled padding, which is what /finance did
+  // in seven places after it was first moved onto the shell.
+  const offenders: string[] = []
+
+  for (const name of PAGES) {
+    const src = pageSource(name)
+    if (src.includes('px-6 md:px-16 lg:px-24')) offenders.push(name)
+  }
+
+  assert.deepEqual(offenders, [], `PageShell owns the gutters: ${offenders.join(', ')}`)
+})
+
+test('section headings use the one label style', () => {
+  // The app's section label is `text-[10px] font-mono tracking-[0.2em]
+  // uppercase`. `/finance` was using `tracking-widest` at `text-xs`, which is
+  // visibly wider and larger than every other label in the product.
+  const offenders: string[] = []
+
+  for (const name of PAGES) {
+    const src = pageSource(name)
+    if (src.includes('tracking-widest')) offenders.push(name)
+  }
+
+  assert.deepEqual(
+    offenders,
+    [],
+    `use tracking-[0.2em] for labels, not tracking-widest: ${offenders.join(', ')}`
+  )
+})
+
+test('Panel and StatCard agree on the dashboard card tokens', () => {
+  const panel = read(path.join(REPO_ROOT, 'src', 'components', 'app', 'panel.tsx'))
+  const card = read(path.join(REPO_ROOT, 'src', 'components', 'app', 'stat-card.tsx'))
+
+  for (const [name, src] of [
+    ['Panel', panel],
+    ['StatCard', card],
+  ] as const) {
+    assert.ok(src.includes('bg-card'), `${name} must use the bg-card token`)
+    assert.ok(src.includes('border-border/50'), `${name} must use the dashboard border token`)
+    assert.ok(src.includes('rounded-xl'), `${name} must use the dashboard radius`)
+  }
+})

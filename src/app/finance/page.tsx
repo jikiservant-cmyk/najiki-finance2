@@ -11,6 +11,8 @@
 
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { PageShell } from '@/components/app/page-shell'
+import { Panel, PanelValue } from '@/components/app/panel'
+import { StatCard, StatGrid } from '@/components/app/stat-card'
 
 interface SeriesPoint {
   date: string
@@ -455,6 +457,10 @@ export default function FinancePage() {
   const balance = data?.platform?.balance ?? null
   const difference = data?.platform?.difference ?? null
   const providerEmpty = balance !== null && balance <= 0
+  /** Provider account number, masked for display. Never the full number. */
+  const accountMask = data?.platform?.accountNumber
+    ? `${data.platform.accountNumber.slice(0, 4)}••••${data.platform.accountNumber.slice(-2)}`
+    : '—'
 
   const submitWithdrawal = async (e: React.FormEvent) => {
     e.preventDefault()
@@ -497,33 +503,33 @@ export default function FinancePage() {
       subtitle="The platform's own LivePay float — what it holds, what it owes, and paying it out."
       actions={
         <div className="flex flex-wrap items-center gap-3 text-sm font-mono">
-                <span className="text-foreground/40">{windowDays}d</span>
+                <span className="text-muted-foreground text-[11px]">{windowDays}d</span>
                 {[7, 30, 90].map((d) => (
                   <button
                     key={d}
                     type="button"
                     onClick={() => setWindowDays(d)}
-                    className={`px-2 py-1 border ${
+                    className={`px-2.5 py-1 rounded-md border text-[11px] transition-colors ${
                       windowDays === d
-                        ? 'border-accent/50 text-accent bg-accent/10'
-                        : 'border-foreground/10 text-foreground/40 hover:text-foreground/70'
+                        ? 'border-primary/50 text-primary bg-primary/10'
+                        : 'border-border/60 text-muted-foreground hover:text-foreground'
                     }`}
                   >
                     {d}d
                   </button>
                 ))}
                 {forexOptions.length > 0 && (
-                  <span className="flex items-center gap-1 ml-2 pl-3 border-l border-foreground/10">
-                    <span className="text-foreground/30 text-[10px] uppercase tracking-widest">view in</span>
+                  <span className="flex items-center gap-1.5 ml-2 pl-3 border-l border-border/60">
+                    <span className="text-muted-foreground/60 text-[10px] uppercase tracking-[0.2em]">view in</span>
                     {[currency, ...forexOptions].map((code) => (
                       <button
                         key={code}
                         type="button"
                         onClick={() => setDisplayCurrency(code === currency ? '' : code)}
-                        className={`px-2 py-1 border text-[11px] ${
+                        className={`px-2.5 py-1 rounded-md border text-[11px] transition-colors ${
                           (displayCurrency || currency) === code
                             ? 'border-emerald-500/40 text-emerald-400 bg-emerald-500/10'
-                            : 'border-foreground/10 text-foreground/40 hover:text-foreground/70'
+                            : 'border-border/60 text-muted-foreground hover:text-foreground'
                         }`}
                       >
                         {code}
@@ -534,11 +540,11 @@ export default function FinancePage() {
         </div>
       }
     >
-      <div className="space-y-2">
+      <div className="space-y-4">
 
         {activeRate && (
-          <div className="px-6 md:px-16 lg:px-24 py-2">
-            <div className="border border-amber-500/25 bg-amber-500/5 px-4 py-2 text-[11px] font-mono text-amber-400/80 flex flex-wrap gap-x-3">
+          <div>
+            <div className="border border-amber-500/25 bg-amber-500/5 rounded-lg px-4 py-2.5 text-[11px] font-mono text-amber-400/80 flex flex-wrap gap-x-3">
               <span>
                 Viewing in {shownCurrency} at 1 {currency} = {activeRate.rate} {shownCurrency}
               </span>
@@ -551,101 +557,74 @@ export default function FinancePage() {
         )}
 
         {error && (
-          <div className="px-6 md:px-16 lg:px-24 py-2">
-            <div className="border border-red-500/30 bg-red-500/10 px-4 py-3 text-sm text-red-300 font-mono">
+          <div>
+            <div className="border border-red-500/30 bg-red-500/10 rounded-lg px-4 py-3 text-sm text-red-300 font-mono">
               Could not load finance data: {error}
             </div>
           </div>
         )}
 
         {/* Live balance + ledger */}
-        <div className="px-6 md:px-16 lg:px-24 py-4">
-          <div className="grid grid-cols-1 lg:grid-cols-3 gap-3">
-            <div className="border border-foreground/10 bg-card/60 p-5 lg:col-span-1">
-              <div className="flex items-center justify-between">
-                <span className="text-[10px] font-mono uppercase tracking-widest text-foreground/40">
-                  {data?.platform?.providerName ?? 'LivePay'} balance
-                </span>
-                <span
-                  className={`text-[10px] font-mono px-1.5 py-0.5 border ${
-                    data?.platform?.available
-                      ? 'border-emerald-500/30 text-emerald-400 bg-emerald-500/10'
-                      : 'border-amber-500/30 text-amber-400 bg-amber-500/10'
-                  }`}
-                >
-                  {loading ? 'checking' : data?.platform?.available ? 'live' : 'unavailable'}
-                </span>
-              </div>
-              <div
-                className={`mt-3 text-3xl md:text-4xl font-mono tracking-tight ${
-                  providerEmpty ? 'text-red-400' : balance === null ? 'text-foreground/40' : 'text-foreground'
-                }`}
-              >
-                {loading ? '…' : balance === null ? '—' : fmtShow(balance)}
-              </div>
-              <div className="mt-2 text-[11px] font-mono text-foreground/40 space-y-1">
-                <div>
-                  account {data?.platform?.accountNumber ? `${data.platform.accountNumber.slice(0, 4)}••••${data.platform.accountNumber.slice(-2)}` : '—'}
-                  {data?.platform?.status ? ` · ${data.platform.status}` : ''}
-                </div>
-                {data?.platform?.error && <div className="text-amber-400/80">{data.platform.error}</div>}
-                {!loading && balance !== null && data?.platform?.checkedAt && (
-                  <div className="text-foreground/25">
-                    read {new Date(data.platform.checkedAt).toLocaleTimeString('en-GB')}
-                  </div>
-                )}
-              </div>
-            </div>
+        {/* The three balances that decide whether a payout can succeed.
+            These were three bespoke blocks with a `font-mono text-3xl` value;
+            they are the page's headline numbers and now read like every other
+            metric in the app. */}
+        <StatGrid>
+          <StatCard
+            label={`${data?.platform?.providerName ?? 'LivePay'} float`}
+            value={loading ? '…' : balance === null ? '—' : fmtShow(balance)}
+            sub={
+              providerEmpty
+                ? 'EMPTY — withdrawals will fail'
+                : data?.platform?.available
+                  ? `live · account ${accountMask}`
+                  : 'provider unavailable'
+            }
+            accent={providerEmpty ? '#f87171' : balance === null ? undefined : '#4ade80'}
+            delay={0}
+          />
+          <StatCard
+            label="Gateway ledger"
+            value={loading ? '…' : fmtShow(data?.platform?.ledgerBalance)}
+            sub="owed across tenant wallets"
+            delay={0.06}
+          />
+          <StatCard
+            label="Difference"
+            value={
+              loading || difference === null
+                ? '—'
+                : `${difference >= 0 ? '+' : ''}${fmtShow(difference)}`
+            }
+            sub={
+              difference === null
+                ? 'needs a readable float'
+                : difference < 0
+                  ? 'float is short of the ledger'
+                  : 'headroom covers fees'
+            }
+            accent={
+              difference === null ? undefined : difference < 0 ? '#f87171' : '#4ade80'
+            }
+            delay={0.12}
+          />
+        </StatGrid>
 
-            <div className="border border-foreground/10 bg-card/60 p-5">
-              <span className="text-[10px] font-mono uppercase tracking-widest text-foreground/40">
-                Gateway ledger
-              </span>
-              <div className="mt-3 text-3xl md:text-4xl font-mono tracking-tight text-foreground/80">
-                {loading ? '…' : fmtShow(data?.platform?.ledgerBalance)}
-              </div>
-              <p className="mt-2 text-[11px] font-mono text-foreground/40 leading-relaxed">
-                What the gateway records as owed across tenant wallets. Legitimately differs from the
-                provider float (fees, top-ups, transfers made in the LivePay dashboard).
-              </p>
-            </div>
-
-            <div className="border border-foreground/10 bg-card/60 p-5">
-              <span className="text-[10px] font-mono uppercase tracking-widest text-foreground/40">
-                Difference
-              </span>
-              <div
-                className={`mt-3 text-3xl md:text-4xl font-mono tracking-tight ${
-                  difference === null
-                    ? 'text-foreground/40'
-                    : difference < 0
-                      ? 'text-red-400'
-                      : 'text-emerald-400'
-                }`}
-              >
-                {loading || difference === null
-                  ? '—'
-                  : `${difference >= 0 ? '+' : ''}${fmtShow(difference)}`}
-              </div>
-              <p className="mt-2 text-[11px] font-mono text-foreground/40 leading-relaxed">
-                {difference === null
-                  ? 'Unavailable until the provider balance can be read.'
-                  : difference < 0
-                    ? 'The provider holds LESS than the ledger owes. A withdrawal may fail — check for failed payouts or manual transfers out.'
-                    : 'The provider holds at least what the ledger owes. Headroom covers fees and in-flight withdrawals.'}
-              </p>
-            </div>
-          </div>
-        </div>
+        {(data?.platform?.error || (!loading && data?.platform?.checkedAt)) && (
+          <p className="text-[11px] font-mono text-muted-foreground/70">
+            {data?.platform?.error ? (
+              <span className="text-amber-400/80">{data.platform.error}</span>
+            ) : (
+              <>float read at {new Date(data!.platform!.checkedAt!).toLocaleTimeString('en-GB')}</>
+            )}
+          </p>
+        )}
 
         {/* Trading-style charts */}
-        <div className="px-6 md:px-16 lg:px-24 py-4">
-          <div className="grid grid-cols-1 xl:grid-cols-2 gap-3">
-            <div className="border border-foreground/10 bg-card/60 p-5">
-              <div className="flex items-center justify-between mb-2">
-                <h2 className="text-xs font-mono uppercase tracking-widest text-foreground/40">
-                  Position · candlesticks
-                </h2>
+        <div className="grid grid-cols-1 xl:grid-cols-2 gap-4">
+            <Panel
+              title="Position · candlesticks"
+              aside={
                 <div className="flex items-center gap-3 text-[10px] font-mono">
                   <span className="flex items-center gap-1 text-emerald-400/70">
                     <span className="w-2 h-2 bg-emerald-400/70 inline-block" /> closed up
@@ -654,9 +633,10 @@ export default function FinancePage() {
                     <span className="w-2 h-2 bg-red-400/70 inline-block" /> closed down
                   </span>
                 </div>
-              </div>
+              }
+            >
               {loading ? (
-                <p className="text-sm text-foreground/40 font-mono h-[260px] flex items-center">loading…</p>
+                <p className="text-sm text-muted-foreground font-mono h-[260px] flex items-center">loading…</p>
               ) : candlePoints.length === 0 ? (
                 <p className="text-sm text-foreground/40 font-mono h-[260px] flex items-center">
                   No movement in this window.
@@ -664,15 +644,12 @@ export default function FinancePage() {
               ) : (
                 <CandleChart candles={candlePoints} />
               )}
-            </div>
+            </Panel>
 
-            <div className="border border-foreground/10 bg-card/60 p-5">
-              <div className="flex items-center justify-between mb-2">
-                <h2 className="text-xs font-mono uppercase tracking-widest text-foreground/40">
-                  Net position · cumulative
-                </h2>
-                <span className="text-[10px] font-mono text-foreground/30">inflow − outflow</span>
-              </div>
+            <Panel
+              title="Net position · cumulative"
+              aside={<span className="text-[10px] font-mono text-muted-foreground/60">inflow − outflow</span>}
+            >
               {loading ? (
                 <p className="text-sm text-foreground/40 font-mono h-[180px] flex items-center">loading…</p>
               ) : series.length === 0 ? (
@@ -682,48 +659,51 @@ export default function FinancePage() {
               ) : (
                 <AreaChart series={displaySeries} />
               )}
-            </div>
-          </div>
+            </Panel>
         </div>
 
-        {/* Totals */}
-        <div className="px-6 md:px-16 lg:px-24 py-4">
-          <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
-            {[
-              { label: `collected · ${windowDays}d`, value: fmtShow(data?.totals?.collectedInWindow), tone: 'text-emerald-400/80' },
-              { label: `paid out · ${windowDays}d`, value: fmtShow(data?.totals?.paidOutInWindow), tone: 'text-red-400/80' },
-              { label: `in flight${activeRate ? ` · ${shownCurrency}` : ''}`, value: fmtShow(data?.totals?.inFlightAmount), tone: 'text-sky-400/80' },
-              { label: 'failed payouts', value: String(data?.totals?.failedPayoutCount ?? 0), tone: 'text-amber-400/80' },
-            ].map((card) => (
-              <div key={card.label} className="border border-foreground/10 bg-card/60 p-4">
-                <div className="text-[10px] font-mono uppercase tracking-widest text-foreground/40">
-                  {card.label}
-                </div>
-                <div className={`mt-2 text-xl font-mono ${card.tone}`}>{loading ? '…' : card.value}</div>
-              </div>
-            ))}
-          </div>
-        </div>
+        {/* Totals — same tile as every other metric in the app. */}
+        <StatGrid>
+          <StatCard
+            label={`collected · ${windowDays}d`}
+            value={loading ? '…' : fmtShow(data?.totals?.collectedInWindow)}
+            accent="#4ade80"
+            delay={0}
+          />
+          <StatCard
+            label={`paid out · ${windowDays}d`}
+            value={loading ? '…' : fmtShow(data?.totals?.paidOutInWindow)}
+            accent="#f87171"
+            delay={0.06}
+          />
+          <StatCard
+            label={`in flight${activeRate ? ` · ${shownCurrency}` : ''}`}
+            value={loading ? '…' : fmtShow(data?.totals?.inFlightAmount)}
+            accent="#38bdf8"
+            delay={0.12}
+          />
+          <StatCard
+            label="failed payouts"
+            value={loading ? '…' : String(data?.totals?.failedPayoutCount ?? 0)}
+            accent="#fbbf24"
+            delay={0.18}
+          />
+        </StatGrid>
 
         {/* Withdraw from the platform */}
-        <div className="px-6 md:px-16 lg:px-24 py-4">
-          <div className="border border-foreground/10 bg-card/60 p-5">
-            <div className="flex flex-col md:flex-row md:items-start md:justify-between gap-4">
+        <Panel
+          title="Withdraw from the platform account"
+          description={
+            <>
+              Sends money out of the platform&apos;s own {data?.platform?.providerName ?? 'LivePay'}{' '}
+              account. This never touches a tenant&apos;s account or wallet — those withdraw through{' '}
+              <span className="text-foreground/60">/api/payouts</span> using their own credentials.
+            </>
+          }
+        >
+            <form onSubmit={submitWithdrawal} className="grid grid-cols-1 md:grid-cols-4 gap-3">
               <div>
-                <h2 className="text-xs font-mono uppercase tracking-widest text-foreground/40">
-                  Withdraw from the platform account
-                </h2>
-                <p className="text-[11px] font-mono text-foreground/40 mt-1 max-w-2xl leading-relaxed">
-                  Sends money out of the platform&apos;s own {data?.platform?.providerName ?? 'LivePay'}{' '}
-                  account. This never touches a tenant&apos;s account or wallet — those withdraw through{' '}
-                  <span className="text-foreground/60">/api/payouts</span> using their own credentials.
-                </p>
-              </div>
-            </div>
-
-            <form onSubmit={submitWithdrawal} className="mt-4 grid grid-cols-1 md:grid-cols-4 gap-3">
-              <div>
-                <label className="text-[10px] font-mono uppercase tracking-widest text-foreground/40">
+                <label className="text-[10px] font-mono uppercase tracking-[0.2em] text-muted-foreground">
                   amount ({currency})
                 </label>
                 <input
@@ -731,36 +711,36 @@ export default function FinancePage() {
                   onChange={(e) => setAmount(e.target.value)}
                   inputMode="numeric"
                   placeholder="50000"
-                  className="mt-1 w-full bg-background border border-foreground/10 px-3 py-2 text-sm font-mono focus:border-accent focus:outline-none"
+                  className="mt-1.5 w-full bg-background border border-border/60 rounded-lg px-3 py-2 text-sm font-mono focus:border-primary/60 focus:outline-none"
                 />
               </div>
               <div>
-                <label className="text-[10px] font-mono uppercase tracking-widest text-foreground/40">
+                <label className="text-[10px] font-mono uppercase tracking-[0.2em] text-muted-foreground">
                   destination phone
                 </label>
                 <input
                   value={phone}
                   onChange={(e) => setPhone(e.target.value)}
                   placeholder="0772123456"
-                  className="mt-1 w-full bg-background border border-foreground/10 px-3 py-2 text-sm font-mono focus:border-accent focus:outline-none"
+                  className="mt-1.5 w-full bg-background border border-border/60 rounded-lg px-3 py-2 text-sm font-mono focus:border-primary/60 focus:outline-none"
                 />
               </div>
               <div>
-                <label className="text-[10px] font-mono uppercase tracking-widest text-foreground/40">
+                <label className="text-[10px] font-mono uppercase tracking-[0.2em] text-muted-foreground">
                   description
                 </label>
                 <input
                   value={description}
                   onChange={(e) => setDescription(e.target.value)}
                   placeholder="Float top-up to bank"
-                  className="mt-1 w-full bg-background border border-foreground/10 px-3 py-2 text-sm font-mono focus:border-accent focus:outline-none"
+                  className="mt-1.5 w-full bg-background border border-border/60 rounded-lg px-3 py-2 text-sm font-mono focus:border-primary/60 focus:outline-none"
                 />
               </div>
               <div className="flex items-end">
                 <button
                   type="submit"
                   disabled={submitting || providerEmpty}
-                  className="w-full border border-accent/40 bg-accent/10 text-accent px-3 py-2 text-xs font-mono uppercase tracking-widest hover:bg-accent/20 disabled:opacity-40 disabled:cursor-not-allowed"
+                  className="w-full border border-primary/40 bg-primary/10 text-primary rounded-lg px-3 py-2 text-xs font-mono uppercase tracking-[0.2em] hover:bg-primary/20 disabled:opacity-40 disabled:cursor-not-allowed"
                 >
                   {submitting ? 'sending…' : 'send'}
                 </button>
@@ -768,13 +748,13 @@ export default function FinancePage() {
             </form>
 
             {formError && (
-              <div className="mt-3 border border-red-500/30 bg-red-500/10 px-3 py-2 text-xs text-red-300 font-mono">
+              <div className="mt-3 border border-red-500/30 rounded-lg bg-red-500/10 px-3 py-2 text-xs text-red-300 font-mono">
                 {formError}
               </div>
             )}
 
             {result && (
-              <div className="mt-3 border border-foreground/10 bg-background/60 px-3 py-2 text-xs font-mono space-y-1">
+              <div className="mt-3 border border-border/60 rounded-lg bg-background/60 px-3 py-2 text-xs font-mono space-y-1">
                 <div className="text-foreground/60">
                   {result.reference} · {result.status} · {fmt(result.amount, result.currency)}
                 </div>
@@ -790,19 +770,18 @@ export default function FinancePage() {
                 )}
               </div>
             )}
-          </div>
-        </div>
+        </Panel>
 
         {/* Tenant funding posture */}
-        <div className="px-6 md:px-16 lg:px-24 py-4 pb-16">
-          <div className="flex items-center justify-between mb-3">
-            <h2 className="text-xs font-mono uppercase tracking-widest text-foreground/40">
-              Tenant funding posture
-            </h2>
-            <span className="text-[10px] font-mono text-foreground/30">
+        <Panel
+          title="Tenant funding posture"
+          aside={
+            <span className="text-[10px] font-mono text-muted-foreground/60">
               who can pay out on their own account
             </span>
-          </div>
+          }
+          padding="flush"
+        >
           {loading ? (
             <p className="text-sm text-foreground/40 font-mono">loading…</p>
           ) : (data?.tenants?.length ?? 0) === 0 ? (
@@ -810,10 +789,10 @@ export default function FinancePage() {
               No tenant wallets yet — they open when a collection settles or a withdrawal is paid.
             </p>
           ) : (
-            <div className="overflow-x-auto border border-foreground/10">
+            <div className="overflow-x-auto mt-3 border-t border-border/50">
               <table className="w-full text-xs font-mono">
                 <thead>
-                  <tr className="text-foreground/40 uppercase tracking-widest text-[10px] border-b border-foreground/10">
+                  <tr className="text-muted-foreground uppercase tracking-[0.2em] text-[10px] border-b border-border/50">
                     <th className="text-left px-3 py-2">tenant</th>
                     <th className="text-left px-3 py-2">app</th>
                     <th className="text-right px-3 py-2">ledger</th>
@@ -855,7 +834,7 @@ export default function FinancePage() {
               </table>
             </div>
           )}
-        </div>
+        </Panel>
       </div>
     </PageShell>
   )

@@ -80,15 +80,15 @@ export default function TransactionsPage() {
           />
         </StatGrid>
 
-        <div className="px-6 md:px-16 lg:px-24 py-4">
+        <div>
           <div className="flex flex-wrap gap-3">
-            <select value={filterApp} onChange={e => setFilterApp(e.target.value)} className="bg-card border border-foreground/10 px-3 py-2 text-xs font-mono text-foreground/60 focus:border-accent focus:outline-none">
+            <select value={filterApp} onChange={e => setFilterApp(e.target.value)} className="bg-card border border-border/60 rounded-lg px-3 py-2 text-xs font-mono text-foreground/60 focus:border-primary/60 focus:outline-none">
               <option value="ALL">All Applications</option>
               <option value="sacco">SACCO</option>
               <option value="church">Church</option>
               <option value="school">School</option>
             </select>
-            <select value={filterStatus} onChange={e => setFilterStatus(e.target.value)} className="bg-card border border-foreground/10 px-3 py-2 text-xs font-mono text-foreground/60 focus:border-accent focus:outline-none">
+            <select value={filterStatus} onChange={e => setFilterStatus(e.target.value)} className="bg-card border border-border/60 rounded-lg px-3 py-2 text-xs font-mono text-foreground/60 focus:border-primary/60 focus:outline-none">
               <option value="ALL">All Status</option>
               <option value="success">Success</option>
               <option value="pending">Pending</option>
@@ -96,21 +96,21 @@ export default function TransactionsPage() {
               <option value="failed">Failed</option>
               <option value="expired">Expired</option>
             </select>
-            <select value={filterType} onChange={e => setFilterType(e.target.value)} className="bg-card border border-foreground/10 px-3 py-2 text-xs font-mono text-foreground/60 focus:border-accent focus:outline-none">
+            <select value={filterType} onChange={e => setFilterType(e.target.value)} className="bg-card border border-border/60 rounded-lg px-3 py-2 text-xs font-mono text-foreground/60 focus:border-primary/60 focus:outline-none">
               <option value="ALL">All Types</option>
               {paymentTypes.map(t => <option key={t} value={t}>{(t || '').replace(/_/g, ' ')}</option>)}
             </select>
           </div>
         </div>
 
-        <div className="px-6 md:px-16 lg:px-24 pb-8">
+        <div>
           {loading ? (
             <div className="space-y-3">{Array.from({ length: 8 }).map((_, i) => <div key={i} className="h-12 bg-card border border-foreground/5 animate-pulse" />)}</div>
           ) : (
-            <div className="bg-card border border-foreground/10 overflow-x-auto">
+            <div className="bg-card border border-border/50 rounded-xl overflow-x-auto">
               <table className="w-full text-left">
                 <thead>
-                  <tr className="border-b border-foreground/10">
+                  <tr className="border-b border-border/50">
                     {['Reference', 'App', 'Tenant', 'Type', 'Amount', 'Provider', 'Phone', 'Entity', 'Date', 'Status'].map(h => (
                       <th key={h} className="text-[10px] font-mono tracking-[0.15em] text-foreground/30 uppercase p-3 pr-4">{h}</th>
                     ))}

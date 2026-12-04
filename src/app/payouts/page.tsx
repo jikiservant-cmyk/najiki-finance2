@@ -158,7 +158,7 @@ export default function PayoutsPage() {
             <select
               value={filterStatus}
               onChange={(e) => setFilterStatus(e.target.value)}
-              className="bg-card border border-foreground/10 px-3 py-2 text-xs font-mono text-foreground/60 focus:border-accent focus:outline-none"
+              className="bg-card border border-border/60 rounded-lg px-3 py-2 text-xs font-mono text-foreground/60 focus:border-primary/60 focus:outline-none"
             >
               <option value="ALL">ALL STATUSES</option>
               {['pending', 'processing', 'success', 'failed'].map((s) => (
@@ -171,8 +171,8 @@ export default function PayoutsPage() {
         </div>
 
         {/* Wallet balances */}
-        <div className="px-6 md:px-16 lg:px-24 py-4">
-          <h2 className="text-xs font-mono uppercase tracking-widest text-foreground/40 mb-3">
+        <div>
+          <h2 className="text-xs font-mono uppercase tracking-[0.2em] text-foreground/40 mb-3">
             Tenant wallets
           </h2>
           {loading && <p className="text-sm text-foreground/40 font-mono">loading…</p>}
@@ -183,7 +183,7 @@ export default function PayoutsPage() {
           )}
           <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3">
             {(data?.wallets ?? []).map((wallet) => (
-              <div key={wallet.walletId} className="border border-foreground/10 bg-card/60 p-4">
+              <div key={wallet.walletId} className="bg-card border border-border/50 rounded-xl p-4">
                 <div className="flex items-baseline justify-between gap-2">
                   <span className="text-sm font-semibold truncate">
                     {wallet.tenantName ?? wallet.tenantCode ?? 'Tenant'}
@@ -208,14 +208,14 @@ export default function PayoutsPage() {
         </div>
 
         {/* Withdrawals */}
-        <div className="px-6 md:px-16 lg:px-24 py-4 pb-24">
-          <h2 className="text-xs font-mono uppercase tracking-widest text-foreground/40 mb-3">
+        <div>
+          <h2 className="text-xs font-mono uppercase tracking-[0.2em] text-foreground/40 mb-3">
             Withdrawal requests
           </h2>
-          <div className="overflow-x-auto border border-foreground/10">
+          <div className="overflow-x-auto bg-card border border-border/50 rounded-xl">
             <table className="w-full text-sm">
               <thead>
-                <tr className="text-[10px] font-mono uppercase tracking-widest text-foreground/40 border-b border-foreground/10">
+                <tr className="text-[10px] font-mono uppercase tracking-[0.2em] text-foreground/40 border-b border-border/50">
                   <th className="text-left px-3 py-2">Reference</th>
                   <th className="text-left px-3 py-2">Tenant</th>
                   <th className="text-right px-3 py-2">Amount</th>
