@@ -10,9 +10,7 @@
 // bleeding, and how much of it is committed?
 
 import { useCallback, useEffect, useMemo, useState } from 'react'
-import { Navigation } from '@/components/app/navigation'
-import { FloatingGeometry } from '@/components/app/floating-geometry'
-import { CursorTrail } from '@/components/app/cursor-trail'
+import { PageShell } from '@/components/app/page-shell'
 
 interface SeriesPoint {
   date: string
@@ -493,65 +491,50 @@ export default function FinancePage() {
   }
 
   return (
-    <main className="min-h-screen relative">
-      <FloatingGeometry />
-      <CursorTrail />
-      <Navigation />
-      <div className="pt-14">
-        {/* Header */}
-        <div className="px-6 md:px-16 lg:px-24 pt-8 pb-4">
-          <div className="flex flex-col md:flex-row md:items-end md:justify-between gap-4">
-            <div>
-              <h1 className="text-3xl md:text-4xl font-black tracking-tight">Finance</h1>
-              <p className="text-sm text-foreground/40 mt-1">
-                The platform&apos;s own LivePay float — what it holds, what it owes, and paying it out
-              </p>
-            </div>
-            <div className="flex flex-wrap items-center gap-3 text-sm font-mono">
-              <span className="text-foreground/40">{windowDays}d</span>
-              {[7, 30, 90].map((d) => (
-                <button
-                  key={d}
-                  type="button"
-                  onClick={() => setWindowDays(d)}
-                  className={`px-2 py-1 border ${
-                    windowDays === d
-                      ? 'border-accent/50 text-accent bg-accent/10'
-                      : 'border-foreground/10 text-foreground/40 hover:text-foreground/70'
-                  }`}
-                >
-                  {d}d
-                </button>
-              ))}
-              {forexOptions.length > 0 && (
-                <span className="flex items-center gap-1 ml-2 pl-3 border-l border-foreground/10">
-                  <span className="text-foreground/30 text-[10px] uppercase tracking-widest">view in</span>
-                  {[currency, ...forexOptions].map((code) => (
-                    <button
-                      key={code}
-                      type="button"
-                      onClick={() => setDisplayCurrency(code === currency ? '' : code)}
-                      className={`px-2 py-1 border text-[11px] ${
-                        (displayCurrency || currency) === code
-                          ? 'border-emerald-500/40 text-emerald-400 bg-emerald-500/10'
-                          : 'border-foreground/10 text-foreground/40 hover:text-foreground/70'
-                      }`}
-                    >
-                      {code}
-                    </button>
-                  ))}
-                </span>
-              )}
-              <button
-                onClick={load}
-                className="text-foreground/50 hover:text-accent underline underline-offset-4"
-                type="button"
-              >
-                refresh
-              </button>
-            </div>
-          </div>
+    <PageShell
+      title="Platform"
+      highlight="Finance"
+      subtitle="The platform's own LivePay float — what it holds, what it owes, and paying it out."
+      actions={
+        <div className="flex flex-wrap items-center gap-3 text-sm font-mono">
+                <span className="text-foreground/40">{windowDays}d</span>
+                {[7, 30, 90].map((d) => (
+                  <button
+                    key={d}
+                    type="button"
+                    onClick={() => setWindowDays(d)}
+                    className={`px-2 py-1 border ${
+                      windowDays === d
+                        ? 'border-accent/50 text-accent bg-accent/10'
+                        : 'border-foreground/10 text-foreground/40 hover:text-foreground/70'
+                    }`}
+                  >
+                    {d}d
+                  </button>
+                ))}
+                {forexOptions.length > 0 && (
+                  <span className="flex items-center gap-1 ml-2 pl-3 border-l border-foreground/10">
+                    <span className="text-foreground/30 text-[10px] uppercase tracking-widest">view in</span>
+                    {[currency, ...forexOptions].map((code) => (
+                      <button
+                        key={code}
+                        type="button"
+                        onClick={() => setDisplayCurrency(code === currency ? '' : code)}
+                        className={`px-2 py-1 border text-[11px] ${
+                          (displayCurrency || currency) === code
+                            ? 'border-emerald-500/40 text-emerald-400 bg-emerald-500/10'
+                            : 'border-foreground/10 text-foreground/40 hover:text-foreground/70'
+                        }`}
+                      >
+                        {code}
+                      </button>
+                    ))}
+                  </span>
+                )}
         </div>
+      }
+    >
+      <div className="space-y-2">
 
         {activeRate && (
           <div className="px-6 md:px-16 lg:px-24 py-2">
@@ -874,6 +857,6 @@ export default function FinancePage() {
           )}
         </div>
       </div>
-    </main>
+    </PageShell>
   )
 }

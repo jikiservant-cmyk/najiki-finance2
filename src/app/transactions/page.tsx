@@ -2,9 +2,9 @@
 
 import { useEffect, useState } from 'react'
 import { motion } from 'framer-motion'
-import { Navigation } from '@/components/app/navigation'
-import { FloatingGeometry } from '@/components/app/floating-geometry'
-import { CursorTrail } from '@/components/app/cursor-trail'
+import { PageShell } from '@/components/app/page-shell'
+import { StatCard, StatGrid } from '@/components/app/stat-card'
+import { StatusBadge } from '@/components/app/status-badge'
 
 interface PaymentIntent {
   id: string; reference: string; application: string; applicationCode: string
@@ -34,8 +34,6 @@ const fmtDate = (d: string | Date | undefined | null) => {
 }
 
 const appColors: Record<string, string> = { sacco: '#4ade80', church: '#fbbf24', school: '#fb923c' }
-const statusColors: Record<string, string> = { success: 'bg-emerald-500/15 text-emerald-400 border border-emerald-500/20', pending: 'bg-amber-500/15 text-amber-400 border border-amber-500/20', processing: 'bg-sky-500/15 text-sky-400 border border-sky-500/20', failed: 'bg-red-500/15 text-red-400 border border-red-500/20', expired: 'bg-zinc-500/15 text-zinc-400 border border-zinc-500/20', cancelled: 'bg-zinc-500/15 text-zinc-400 border border-zinc-500/20' }
-
 export default function TransactionsPage() {
   const [data, setData] = useState<DashboardData | null>(null)
   const [loading, setLoading] = useState(true)
@@ -64,26 +62,23 @@ export default function TransactionsPage() {
   const successFiltered = filtered.filter(p => p.status === 'success').length
 
   return (
-    <main className="min-h-screen relative">
-      <FloatingGeometry />
-      <CursorTrail />
-      <Navigation />
-      <div className="pt-14">
-        <div className="px-6 md:px-16 lg:px-24 pt-8 pb-4">
-          <div className="flex flex-col md:flex-row md:items-end md:justify-between gap-4">
-            <div>
-              <h1 className="text-3xl md:text-4xl font-black tracking-tight">Payment Intents</h1>
-              <p className="text-sm text-foreground/40 mt-1">All payment intents across applications and tenants</p>
-            </div>
-            <div className="flex gap-4 text-sm font-mono">
-              <span className="text-foreground/40">{filtered.length} results</span>
-              <span className="text-foreground/20">|</span>
-              <span className="text-accent/70">{fmt(totalFiltered)}</span>
-              <span className="text-foreground/20">|</span>
-              <span className="text-green-400/70">{successFiltered} successful</span>
-            </div>
-          </div>
-        </div>
+    <PageShell
+      title="Payment"
+      highlight="Intents"
+      subtitle="Every payment intent across applications and tenants."
+    >
+      <div className="space-y-4">
+        <StatGrid>
+          <StatCard label="Intents" value={String(filtered.length)} sub="in view" delay={0} />
+          <StatCard label="Value" value={fmt(totalFiltered)} sub="total collected" delay={0.06} />
+          <StatCard
+            label="Successful"
+            value={String(successFiltered)}
+            sub="settled"
+            accent="#4ade80"
+            delay={0.12}
+          />
+        </StatGrid>
 
         <div className="px-6 md:px-16 lg:px-24 py-4">
           <div className="flex flex-wrap gap-3">
@@ -135,7 +130,7 @@ export default function TransactionsPage() {
                       <td className="text-xs font-mono text-foreground/40 p-3 pr-4">{fmtDate(p.createdAt)}</td>
                       <td className="p-3">
                         <div className="flex flex-col items-start gap-1">
-                          <span className={`text-[10px] font-mono tracking-wider px-2 py-0.5 rounded-sm ${statusColors[p.status] || ''}`}>{p.status}</span>
+                          <StatusBadge status={p.status} size="sm" />
                           {p.failureReason && (
                             <span
                               title={p.failureReason}
@@ -155,12 +150,6 @@ export default function TransactionsPage() {
           )}
         </div>
       </div>
-      <footer className="px-6 md:px-16 lg:px-24 py-6 border-t border-foreground/5 mt-auto">
-        <div className="flex items-center justify-between">
-          <span className="text-[10px] font-mono text-foreground/20">Na&apos;jiki Tech — Payment Service</span>
-          <span className="text-[10px] font-mono text-foreground/20">{new Date().getFullYear()}</span>
-        </div>
-      </footer>
-    </main>
+    </PageShell>
   )
 }

@@ -2,9 +2,8 @@
 
 import { useEffect, useState } from 'react'
 import { motion } from 'framer-motion'
-import { Navigation } from '@/components/app/navigation'
-import { FloatingGeometry } from '@/components/app/floating-geometry'
-import { CursorTrail } from '@/components/app/cursor-trail'
+import { PageShell } from '@/components/app/page-shell'
+import { StatCard, StatGrid } from '@/components/app/stat-card'
 import { useToast } from '@/hooks/use-toast'
 import { Button } from '@/components/ui/button'
 import { Zap, RefreshCw, CheckCircle2, AlertTriangle, Play, HelpCircle } from 'lucide-react'
@@ -161,29 +160,24 @@ export default function WebhooksPage() {
   const errorCount = safeLogs.filter(l => l.processingError).length
 
   return (
-    <main className="min-h-screen relative">
-      <FloatingGeometry />
-      <CursorTrail />
-      <Navigation />
-      <div className="pt-14">
-        <div className="px-6 md:px-16 lg:px-24 pt-8 pb-4">
-          <div className="flex flex-col md:flex-row md:items-end md:justify-between gap-4">
-            <div>
-              <h1 className="text-3xl md:text-4xl font-black tracking-tight flex items-center gap-2">
-                Webhook Logs
-              </h1>
-              <p className="text-sm text-foreground/40 mt-1">Every webhook received — valid or not. Evidence trail for disputes and debugging.</p>
-            </div>
-            <div className="flex gap-4 text-sm font-mono">
-              <span className="text-foreground/40">{safeLogs.length} total</span>
-              <span className="text-foreground/20">|</span>
-              <span className="text-green-400/70">{verifiedCount} verified</span>
-              <span className="text-foreground/20">|</span>
-              <span className="text-blue-400/70">{processedCount} processed</span>
-              {errorCount > 0 && <><span className="text-foreground/20">|</span><span className="text-red-400/70">{errorCount} errors</span></>}
-            </div>
-          </div>
-        </div>
+    <PageShell
+      title="Webhook"
+      highlight="Logs"
+      subtitle="Every webhook received — valid or not. The evidence trail for disputes and debugging."
+    >
+      <div className="space-y-4">
+        <StatGrid>
+          <StatCard label="Received" value={String(safeLogs.length)} sub="all deliveries" delay={0} />
+          <StatCard label="Verified" value={String(verifiedCount)} sub="signature valid" accent="#4ade80" delay={0.06} />
+          <StatCard label="Processed" value={String(processedCount)} sub="applied to a payment" accent="#60a5fa" delay={0.12} />
+          <StatCard
+            label="Errors"
+            value={String(errorCount)}
+            sub="needs attention"
+            accent={errorCount > 0 ? '#f87171' : undefined}
+            delay={0.18}
+          />
+        </StatGrid>
 
         {/* Stats Cards */}
         <div className="px-6 md:px-16 lg:px-24 py-2">
@@ -450,12 +444,6 @@ export default function WebhooksPage() {
           )}
         </div>
       </div>
-      <footer className="px-6 md:px-16 lg:px-24 py-6 border-t border-foreground/5 mt-auto">
-        <div className="flex items-center justify-between">
-          <span className="text-[10px] font-mono text-foreground/20">Na&apos;jiki Tech — Payment Service</span>
-          <span className="text-[10px] font-mono text-foreground/20">{new Date().getFullYear()}</span>
-        </div>
-      </footer>
-    </main>
+    </PageShell>
   )
 }
