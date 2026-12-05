@@ -2,9 +2,8 @@
 
 import { useEffect, useState, useCallback } from 'react'
 import { motion } from 'framer-motion'
-import { Navigation } from '@/components/app/navigation'
-import { CursorTrail } from '@/components/app/cursor-trail'
-import { FloatingGeometry } from '@/components/app/floating-geometry'
+import { PageShell } from '@/components/app/page-shell'
+import { StatusBadge } from '@/components/app/status-badge'
 import { TiltCard } from '@/components/app/tilt-card'
 import { SendSmsForm } from '@/components/app/send-sms-form'
 import Link from 'next/link'
@@ -42,13 +41,6 @@ const fmtDate = (d: string | Date | undefined | null) => {
 // Color palette
 const appColors: Record<string, string> = { sacco: '#4ade80', church: '#fbbf24', school: '#fb923c' }
 const provColors: Record<string, string> = { africastalking: '#38bdf8', twilio: '#f87171' }
-const statusColors: Record<string, string> = {
-  delivered: 'bg-emerald-500/15 text-emerald-400 border border-emerald-500/20',
-  pending: 'bg-amber-500/15 text-amber-400 border border-amber-500/20',
-  queued: 'bg-sky-500/15 text-sky-400 border border-sky-500/20',
-  failed: 'bg-red-500/15 text-red-400 border border-red-500/20',
-}
-
 function BarChart({ data, maxVal, color, failData }: { data: number[]; maxVal: number; color: string; failData?: number[] }) {
   const [hoveredBar, setHoveredBar] = useState<number | null>(null)
   const safeData = Array.isArray(data) ? data : []
@@ -195,51 +187,23 @@ export default function MessagingDashboard() {
   const queueStalled = queueStalledMinutes >= STALLED_QUEUE_MINUTES
 
   return (
-    <main className="min-h-screen relative">
-      <FloatingGeometry />
-      <CursorTrail />
-      <Navigation />
-
-      <div className="pt-16">
-        <div className="px-6 md:px-16 lg:px-24 pt-8 pb-6">
-          <motion.div initial={{ opacity: 0 }} animate={{ opacity: 1 }} transition={{ duration: 0.4 }}>
-            <div className="overflow-hidden">
-              <motion.h1
-                initial={{ y: 80 }}
-                animate={{ y: 0 }}
-                transition={{ delay: 0.3, duration: 0.8, ease: [0.22, 1, 0.36, 1] }}
-                className="text-4xl md:text-6xl font-black tracking-[-0.03em]"
-              >
-                Messaging<span className="text-primary"> HQ</span>
-              </motion.h1>
-            </div>
-            <motion.div
-              initial={{ scaleX: 0 }}
-              animate={{ scaleX: 1 }}
-              transition={{ delay: 1, duration: 1, ease: [0.22, 1, 0.36, 1] }}
-              className="h-px bg-gradient-to-r from-primary via-primary/30 to-transparent mt-4 origin-left"
-            />
-            <motion.div
-              initial={{ opacity: 0, y: 10 }}
-              animate={{ opacity: 1, y: 0 }}
-              transition={{ delay: 1.4, duration: 0.5 }}
-              className="flex flex-col md:flex-row md:items-center md:justify-between mt-4 gap-3"
-            >
-              <p className="text-sm text-muted-foreground">Omnichannel Messaging — SMS, WhatsApp, Push</p>
-              <div className="flex items-center gap-3">
-                <div className="inline-flex items-center gap-1.5 px-2 py-1 rounded-full text-xs font-medium bg-emerald-500/15 text-emerald-400 border border-emerald-500/20">
-                  <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse" />
-                  Live
-                </div>
-                <div className="w-2 h-2 rounded-full bg-emerald-400 pulse-live" />
-                <span className="text-[10px] font-mono text-muted-foreground">Providers online</span>
-              </div>
-            </motion.div>
-          </motion.div>
+    <PageShell
+      title="Messaging"
+      highlight="HQ"
+      subtitle="Omnichannel messaging — SMS, WhatsApp, push."
+      actions={
+        <div className="flex items-center gap-3">
+          <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium bg-emerald-500/15 text-emerald-400 border border-emerald-500/20">
+            <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse" />
+            Live
+          </div>
+          <span className="text-[10px] font-mono text-muted-foreground">Providers online</span>
         </div>
+      }
+    >
 
         {error && (
-          <div className="px-6 md:px-16 lg:px-24 mb-4">
+          <div className="mb-4">
             <div className="p-4 rounded-xl border border-amber-500/30 bg-amber-500/10 text-amber-200 text-xs font-mono flex items-center justify-between">
               <span>{error === 'Unauthorized' ? 'Authentication required. Please sign in to view live messaging stats.' : error}</span>
               <button onClick={refresh} className="px-3 py-1 bg-amber-500/20 hover:bg-amber-500/30 rounded border border-amber-500/40 text-amber-200 transition-colors">
@@ -250,7 +214,7 @@ export default function MessagingDashboard() {
         )}
 
         {loading ? (
-          <div className="px-6 md:px-16 lg:px-24 py-8 grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-4">
+          <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-4">
             {Array.from({ length: 6 }).map((_, i) => (
               <motion.div key={i} initial={{ opacity: 0 }} animate={{ opacity: 1 }} transition={{ delay: i * 0.1 }} className="p-6 bg-card border border-border/50 rounded-xl animate-pulse">
                 <div className="h-3 bg-foreground/10 w-20 mb-2 rounded" />
@@ -259,7 +223,7 @@ export default function MessagingDashboard() {
             ))}
           </div>
         ) : (
-          <div className="px-6 md:px-16 lg:px-24 py-4 space-y-6">
+          <div className="space-y-4">
             <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-4 scene-3d">
               {[
                 { label: 'Total Requests', value: (safeData.totalSent ?? 0).toLocaleString(), sub: 'All SMS states', accent: '#38bdf8', delay: 1.6 },
@@ -401,7 +365,7 @@ export default function MessagingDashboard() {
                           <td className="text-xs font-mono py-2.5 pr-4 font-medium" style={{ color: appColors[m.applicationCode] }}>{m.applicationCode}</td>
                           <td className="text-xs font-mono text-muted-foreground py-2.5 pr-4">{m.providerCode}</td>
                           <td className="text-xs font-mono text-muted-foreground py-2.5 pr-4">{fmtDate(m.createdAt)}</td>
-                          <td className="py-2.5"><span className={`text-[10px] font-mono tracking-wider px-2.5 py-1 rounded-md ${statusColors[m.status] || ''}`}>{m.status}</span></td>
+                          <td className="py-2.5"><StatusBadge status={m.status} /></td>
                           {/* Without this column "failed" is the whole story: the
                               provider's own reason, whether it was ever reached,
                               and how many attempts were made were all stored but
@@ -423,14 +387,6 @@ export default function MessagingDashboard() {
             </div>
           </div>
         )}
-      </div>
-
-      <footer className="px-6 md:px-16 lg:px-24 py-6 border-t border-border/30 mt-8">
-        <div className="flex items-center justify-between">
-          <span className="text-[10px] font-mono text-muted-foreground">Na&apos;jiki Tech — Messaging Service</span>
-          <span className="text-[10px] font-mono text-muted-foreground">{new Date().getFullYear()}</span>
-        </div>
-      </footer>
-    </main>
+    </PageShell>
   )
 }

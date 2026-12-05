@@ -30,6 +30,8 @@ import { appRequiresTenantCredentials } from '@/lib/constants'
 import { toMinorUnits, minorUnitsToDecimalString } from '@/lib/money'
 import { safeJsonObject } from '@/lib/json'
 import { checkPayoutPhone, resolvePayoutTenant } from '@/lib/payout-security'
+import { recordPayoutRejection } from '@/lib/payout-rejections'
+import { readJsonWithLimit } from '@/lib/request-body'
 import {
   decidePayoutBalance,
   isTerminalPayoutStatus,
@@ -60,8 +62,14 @@ function generatePayoutReference(appCode: string): string {
   return `${appCode.slice(0, 6).toUpperCase()}-OUT-${time}-${rand}`.slice(0, 30)
 }
 
-function rateLimitResponse(decision: { status: number; message: string; retryAfter?: string }) {
-  const headers: Record<string, string> = {}
+/**
+ * Ceiling on a payout request body. Applied while reading, before parsing, so a
+ * chunked request with no Content-Length is bounded too. Shared with the
+ * deposit handler by intent: both create money, so both deserve the same limit.
+ */
+const MAX_PAYOUT_BODY_BYTES = 32 * 1024
+
+function rateLimitResponse(decision: { status: number; message: string; retryAfter?: string }) {  const headers: Record<string, string> = {}
   if (decision.retryAfter) headers['Retry-After'] = decision.retryAfter
   return NextResponse.json({ error: decision.message }, { status: decision.status, headers })
 }
@@ -120,12 +128,23 @@ export async function handleCreatePayout(request: Request) {
     const keyDecision = await checkRateLimit('payouts-key', apiKey, { tokens: 10, window: '1 m', timeoutMs: 3000 })
     if (!keyDecision.ok) return rateLimitResponse(keyDecision)
 
-    let rawBody: any
-    try {
-      rawBody = await request.json()
-    } catch {
+    // ── Body read with a cap applied DURING the read ─────────────────────────
+    //
+    // `request.json()` buffers the whole payload before any validation runs, so
+    // a caller holding a valid key could force an arbitrarily large allocation on
+    // the one endpoint class that must not fall over. `metadata` has no size
+    // bound of its own, so schema validation cannot catch this either — the cap
+    // has to come before the parse. 32 KB is far above any real payout (the
+    // largest legitimate body is a phone number, a reference and a small
+    // metadata object) and far below anything that threatens the function.
+    const parsedBody = await readJsonWithLimit(request, MAX_PAYOUT_BODY_BYTES)
+    if (!parsedBody.ok) {
+      if (parsedBody.reason === 'too-large') {
+        return NextResponse.json({ error: 'Payload too large' }, { status: 413 })
+      }
       return NextResponse.json({ error: 'Invalid JSON body' }, { status: 400 })
     }
+    const rawBody: any = parsedBody.data
 
     const normalised = normaliseBody(rawBody)
     const validatedBody = CreatePayoutRequestSchema.parse(normalised)
@@ -269,13 +288,30 @@ export async function handleCreatePayout(request: Request) {
       requiresTenant: appRequiresTenantCredentials(application.code),
     })
     if (!tenantResolution.ok) {
+      const httpStatus = tenantResolution.reason === 'UNKNOWN_TENANT' ? 404 : 400
+      // Record the attempt before answering. Without this a partner that sends
+      // the wrong tenantCode gets a 404 and the database retains no evidence
+      // the request ever arrived.
+      await recordPayoutRejection({
+        applicationId: application.id,
+        tenantCode: validatedBody.tenantCode ?? null,
+        httpStatus,
+        code: `PAYOUT_${tenantResolution.reason}`,
+        reason: tenantResolution.reason === 'UNKNOWN_TENANT' ? 'UNKNOWN_TENANT' : 'TENANT_CODE_REQUIRED',
+        detail: tenantResolution.detail,
+        amount: validatedBody.amount,
+        currency: validatedBody.currency,
+        phoneNumber: validatedBody.phoneNumber,
+        idempotencyKey: validatedBody.idempotencyKey,
+        stage: 'payout-handler:tenant-resolution',
+      })
       return NextResponse.json(
         {
           error: tenantResolution.detail,
           code: `PAYOUT_${tenantResolution.reason}`,
           availableTenants: tenants.map((t) => t.code),
         },
-        { status: tenantResolution.reason === 'UNKNOWN_TENANT' ? 404 : 400 }
+        { status: httpStatus }
       )
     }
 
@@ -295,11 +331,26 @@ export async function handleCreatePayout(request: Request) {
     // touches the wallet.
     const credentials = await resolveTenantOrPlatformCredentials(tenant.id, provider.id, tenant.code)
     if (!credentials) {
+      const detail =
+        `Tenant "${tenant.code}" has no active credentials configured for ${providerDisplayName(provider.code)}. ` +
+        'Withdrawals need a disbursement-enabled provider account — configure per-tenant credentials in Setup.'
+      await recordPayoutRejection({
+        applicationId: application.id,
+        tenantId: tenant.id,
+        tenantCode: tenant.code,
+        httpStatus: 503,
+        code: 'PAYOUT_CREDENTIALS_UNAVAILABLE',
+        reason: 'CREDENTIALS_UNAVAILABLE',
+        detail,
+        amount: validatedBody.amount,
+        currency: validatedBody.currency,
+        phoneNumber: validatedBody.phoneNumber,
+        idempotencyKey: validatedBody.idempotencyKey,
+        stage: 'payout-handler:credentials',
+      })
       return NextResponse.json(
         {
-          error:
-            `Tenant "${tenant.code}" has no active credentials configured for ${providerDisplayName(provider.code)}. ` +
-            'Withdrawals need a disbursement-enabled provider account — configure per-tenant credentials in Setup.',
+          error: detail,
           availableProviders: getPayoutProviders(),
         },
         { status: 503 }
@@ -322,12 +373,28 @@ export async function handleCreatePayout(request: Request) {
         `[payouts] REFUSED platform-credential payout for tenant="${tenant.code}" app="${application.code}" ` +
           `credentialSource=${credentials.source} — tenant money must leave the tenant's own provider account`
       )
+      const detail =
+        `Tenant "${tenant.code}" has no disbursement credentials of its own. ` +
+        `This application pays out only from the tenant's own ${providerDisplayName(provider.code)} account — ` +
+        'the platform account is never used for a tenant withdrawal. Configure per-tenant credentials in Setup.'
+      await recordPayoutRejection({
+        applicationId: application.id,
+        tenantId: tenant.id,
+        tenantCode: tenant.code,
+        httpStatus: 409,
+        code: 'PAYOUT_TENANT_CREDENTIALS_REQUIRED',
+        reason: 'PLATFORM_CREDENTIALS_REFUSED',
+        detail,
+        amount: validatedBody.amount,
+        currency: validatedBody.currency,
+        phoneNumber: validatedBody.phoneNumber,
+        idempotencyKey: validatedBody.idempotencyKey,
+        credentialSource: credentials.source,
+        stage: 'payout-handler:credentials-ownership',
+      })
       return NextResponse.json(
         {
-          error:
-            `Tenant "${tenant.code}" has no disbursement credentials of its own. ` +
-            `This application pays out only from the tenant's own ${providerDisplayName(provider.code)} account — ` +
-            'the platform account is never used for a tenant withdrawal. Configure per-tenant credentials in Setup.',
+          error: detail,
           code: 'PAYOUT_TENANT_CREDENTIALS_REQUIRED',
           credentialSource: credentials.source,
           availableProviders: getPayoutProviders(),
@@ -346,12 +413,28 @@ export async function handleCreatePayout(request: Request) {
       mode: resolvePayoutLedgerMode(),
     })
     if (!preflight.ok && (preflight.reason === 'BELOW_MINIMUM' || preflight.reason === 'ABOVE_MAXIMUM')) {
+      const detail =
+        preflight.reason === 'BELOW_MINIMUM'
+          ? `Withdrawal is below the minimum of ${minorUnitsToDecimalString(resolvePayoutMinMinor(), validatedBody.currency)} ${validatedBody.currency}.`
+          : `Withdrawal is above the single-payment maximum of ${minorUnitsToDecimalString(resolvePayoutMaxMinor(), validatedBody.currency)} ${validatedBody.currency}.`
+      await recordPayoutRejection({
+        applicationId: application.id,
+        tenantId: tenant.id,
+        tenantCode: tenant.code,
+        httpStatus: 400,
+        code: `PAYOUT_${preflight.reason}`,
+        reason: preflight.reason,
+        detail,
+        amount: validatedBody.amount,
+        currency: validatedBody.currency,
+        phoneNumber: validatedBody.phoneNumber,
+        idempotencyKey: validatedBody.idempotencyKey,
+        credentialSource: credentials.source,
+        stage: 'payout-handler:amount-bounds',
+      })
       return NextResponse.json(
         {
-          error:
-            preflight.reason === 'BELOW_MINIMUM'
-              ? `Withdrawal is below the minimum of ${minorUnitsToDecimalString(resolvePayoutMinMinor(), validatedBody.currency)} ${validatedBody.currency}.`
-              : `Withdrawal is above the single-payment maximum of ${minorUnitsToDecimalString(resolvePayoutMaxMinor(), validatedBody.currency)} ${validatedBody.currency}.`,
+          error: detail,
           code: `PAYOUT_${preflight.reason}`,
           minimum: Number(minorUnitsToDecimalString(resolvePayoutMinMinor(), validatedBody.currency)),
           maximum: Number(minorUnitsToDecimalString(resolvePayoutMaxMinor(), validatedBody.currency)),

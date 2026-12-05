@@ -8,6 +8,7 @@ import { Label } from '@/components/ui/label'
 import { Switch } from '@/components/ui/switch'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { Textarea } from '@/components/ui/textarea'
+import { PageShell } from '@/components/app/page-shell'
 import { Alert, AlertDescription } from '@/components/ui/alert'
 import { 
   Copy, 
@@ -848,26 +849,27 @@ export default function SetupPage() {
 
   if (loading && applications.length === 0) {
     return (
-      <div className="container mx-auto py-16 flex flex-col items-center justify-center space-y-4">
-        <RefreshCw className="w-8 h-8 animate-spin text-primary" />
-        <p className="text-muted-foreground text-sm">Loading Na'jiki configuration...</p>
-      </div>
+      <PageShell title="Gateway" highlight="Setup" subtitle="Loading configuration…" plain>
+        <div className="flex flex-col items-center justify-center py-24 space-y-4">
+          <RefreshCw className="w-8 h-8 animate-spin text-primary" />
+          <p className="text-muted-foreground text-sm font-mono">Loading Na&apos;jiki configuration…</p>
+        </div>
+      </PageShell>
     )
   }
 
   return (
-    <div className="container mx-auto py-8 max-w-7xl px-4">
-      <div className="flex flex-col md:flex-row md:items-center md:justify-between gap-4 mb-8">
-        <div>
-          <h1 className="text-3xl font-bold tracking-tight">Na'jiki Gateway Setup</h1>
-          <p className="text-muted-foreground text-sm mt-1">
-            Manage applications, payment providers, SACCO tenants, and per-tenant provider API keys.
-          </p>
-        </div>
-        <Button variant="outline" size="sm" onClick={fetchData} className="self-start md:self-auto gap-2">
+    <PageShell
+      title="Gateway"
+      highlight="Setup"
+      subtitle="Applications, payment providers, SACCO tenants, and per-tenant provider API keys."
+      plain
+      actions={
+        <Button variant="outline" size="sm" onClick={fetchData} className="gap-2">
           <RefreshCw className="w-4 h-4" /> Refresh Data
         </Button>
-      </div>
+      }
+    >
 
       {statusMessage && (
         <Alert
@@ -2089,7 +2091,7 @@ export default function SetupPage() {
           </div>
         </TabsContent>
       </Tabs>
-    </div>
+    </PageShell>
   )
 }
 

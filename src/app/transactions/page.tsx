@@ -2,9 +2,9 @@
 
 import { useEffect, useState } from 'react'
 import { motion } from 'framer-motion'
-import { Navigation } from '@/components/app/navigation'
-import { FloatingGeometry } from '@/components/app/floating-geometry'
-import { CursorTrail } from '@/components/app/cursor-trail'
+import { PageShell } from '@/components/app/page-shell'
+import { StatCard, StatGrid } from '@/components/app/stat-card'
+import { StatusBadge } from '@/components/app/status-badge'
 
 interface PaymentIntent {
   id: string; reference: string; application: string; applicationCode: string
@@ -34,8 +34,6 @@ const fmtDate = (d: string | Date | undefined | null) => {
 }
 
 const appColors: Record<string, string> = { sacco: '#4ade80', church: '#fbbf24', school: '#fb923c' }
-const statusColors: Record<string, string> = { success: 'bg-emerald-500/15 text-emerald-400 border border-emerald-500/20', pending: 'bg-amber-500/15 text-amber-400 border border-amber-500/20', processing: 'bg-sky-500/15 text-sky-400 border border-sky-500/20', failed: 'bg-red-500/15 text-red-400 border border-red-500/20', expired: 'bg-zinc-500/15 text-zinc-400 border border-zinc-500/20', cancelled: 'bg-zinc-500/15 text-zinc-400 border border-zinc-500/20' }
-
 export default function TransactionsPage() {
   const [data, setData] = useState<DashboardData | null>(null)
   const [loading, setLoading] = useState(true)
@@ -64,36 +62,33 @@ export default function TransactionsPage() {
   const successFiltered = filtered.filter(p => p.status === 'success').length
 
   return (
-    <main className="min-h-screen relative">
-      <FloatingGeometry />
-      <CursorTrail />
-      <Navigation />
-      <div className="pt-14">
-        <div className="px-6 md:px-16 lg:px-24 pt-8 pb-4">
-          <div className="flex flex-col md:flex-row md:items-end md:justify-between gap-4">
-            <div>
-              <h1 className="text-3xl md:text-4xl font-black tracking-tight">Payment Intents</h1>
-              <p className="text-sm text-foreground/40 mt-1">All payment intents across applications and tenants</p>
-            </div>
-            <div className="flex gap-4 text-sm font-mono">
-              <span className="text-foreground/40">{filtered.length} results</span>
-              <span className="text-foreground/20">|</span>
-              <span className="text-accent/70">{fmt(totalFiltered)}</span>
-              <span className="text-foreground/20">|</span>
-              <span className="text-green-400/70">{successFiltered} successful</span>
-            </div>
-          </div>
-        </div>
+    <PageShell
+      title="Payment"
+      highlight="Intents"
+      subtitle="Every payment intent across applications and tenants."
+    >
+      <div className="space-y-4">
+        <StatGrid>
+          <StatCard label="Intents" value={String(filtered.length)} sub="in view" delay={0} />
+          <StatCard label="Value" value={fmt(totalFiltered)} sub="total collected" delay={0.06} />
+          <StatCard
+            label="Successful"
+            value={String(successFiltered)}
+            sub="settled"
+            accent="#4ade80"
+            delay={0.12}
+          />
+        </StatGrid>
 
-        <div className="px-6 md:px-16 lg:px-24 py-4">
+        <div>
           <div className="flex flex-wrap gap-3">
-            <select value={filterApp} onChange={e => setFilterApp(e.target.value)} className="bg-card border border-foreground/10 px-3 py-2 text-xs font-mono text-foreground/60 focus:border-accent focus:outline-none">
+            <select value={filterApp} onChange={e => setFilterApp(e.target.value)} className="bg-card border border-border/60 rounded-lg px-3 py-2 text-xs font-mono text-foreground/60 focus:border-primary/60 focus:outline-none">
               <option value="ALL">All Applications</option>
               <option value="sacco">SACCO</option>
               <option value="church">Church</option>
               <option value="school">School</option>
             </select>
-            <select value={filterStatus} onChange={e => setFilterStatus(e.target.value)} className="bg-card border border-foreground/10 px-3 py-2 text-xs font-mono text-foreground/60 focus:border-accent focus:outline-none">
+            <select value={filterStatus} onChange={e => setFilterStatus(e.target.value)} className="bg-card border border-border/60 rounded-lg px-3 py-2 text-xs font-mono text-foreground/60 focus:border-primary/60 focus:outline-none">
               <option value="ALL">All Status</option>
               <option value="success">Success</option>
               <option value="pending">Pending</option>
@@ -101,21 +96,21 @@ export default function TransactionsPage() {
               <option value="failed">Failed</option>
               <option value="expired">Expired</option>
             </select>
-            <select value={filterType} onChange={e => setFilterType(e.target.value)} className="bg-card border border-foreground/10 px-3 py-2 text-xs font-mono text-foreground/60 focus:border-accent focus:outline-none">
+            <select value={filterType} onChange={e => setFilterType(e.target.value)} className="bg-card border border-border/60 rounded-lg px-3 py-2 text-xs font-mono text-foreground/60 focus:border-primary/60 focus:outline-none">
               <option value="ALL">All Types</option>
               {paymentTypes.map(t => <option key={t} value={t}>{(t || '').replace(/_/g, ' ')}</option>)}
             </select>
           </div>
         </div>
 
-        <div className="px-6 md:px-16 lg:px-24 pb-8">
+        <div>
           {loading ? (
             <div className="space-y-3">{Array.from({ length: 8 }).map((_, i) => <div key={i} className="h-12 bg-card border border-foreground/5 animate-pulse" />)}</div>
           ) : (
-            <div className="bg-card border border-foreground/10 overflow-x-auto">
+            <div className="bg-card border border-border/50 rounded-xl overflow-x-auto">
               <table className="w-full text-left">
                 <thead>
-                  <tr className="border-b border-foreground/10">
+                  <tr className="border-b border-border/50">
                     {['Reference', 'App', 'Tenant', 'Type', 'Amount', 'Provider', 'Phone', 'Entity', 'Date', 'Status'].map(h => (
                       <th key={h} className="text-[10px] font-mono tracking-[0.15em] text-foreground/30 uppercase p-3 pr-4">{h}</th>
                     ))}
@@ -135,7 +130,7 @@ export default function TransactionsPage() {
                       <td className="text-xs font-mono text-foreground/40 p-3 pr-4">{fmtDate(p.createdAt)}</td>
                       <td className="p-3">
                         <div className="flex flex-col items-start gap-1">
-                          <span className={`text-[10px] font-mono tracking-wider px-2 py-0.5 rounded-sm ${statusColors[p.status] || ''}`}>{p.status}</span>
+                          <StatusBadge status={p.status} size="sm" />
                           {p.failureReason && (
                             <span
                               title={p.failureReason}
@@ -155,12 +150,6 @@ export default function TransactionsPage() {
           )}
         </div>
       </div>
-      <footer className="px-6 md:px-16 lg:px-24 py-6 border-t border-foreground/5 mt-auto">
-        <div className="flex items-center justify-between">
-          <span className="text-[10px] font-mono text-foreground/20">Na&apos;jiki Tech — Payment Service</span>
-          <span className="text-[10px] font-mono text-foreground/20">{new Date().getFullYear()}</span>
-        </div>
-      </footer>
-    </main>
+    </PageShell>
   )
 }

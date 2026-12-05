@@ -10,6 +10,8 @@ import { Label } from '@/components/ui/label'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle, CardFooter } from '@/components/ui/card'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { Loader2, AlertCircle, Info } from 'lucide-react'
+import { FloatingGeometry } from '@/components/app/floating-geometry'
+import { BrandMark } from '@/components/app/brand-mark'
 
 export default function LoginPage() {
   const [email, setEmail] = useState('')
@@ -62,30 +64,40 @@ export default function LoginPage() {
   }
 
   return (
-    <div className="min-h-screen flex items-center justify-center bg-background px-4 py-8">
-      <Card className="w-full max-w-md shadow-lg border-border/60">
+    <div className="relative min-h-screen flex items-center justify-center overflow-hidden bg-background px-4 py-8">
+      {/* Same drifting currency symbols the dashboard uses, so signing in feels
+          like arriving at the app rather than at a separate screen. */}
+      <FloatingGeometry />
+
+      {/* A soft emerald wash. This exists to give the card something to be
+          translucent *against* — a semi-transparent panel over a flat colour
+          looks identical to an opaque one. */}
+      <div
+        aria-hidden="true"
+        className="pointer-events-none absolute inset-0 z-0 bg-[radial-gradient(ellipse_at_50%_0%,oklch(0.72_0.19_155/0.20),transparent_62%)]"
+      />
+
+      <Card
+        className={[
+          // 34%: the panel is now unmistakably glass — the wash reads through it
+          // and the drifting symbols are visible behind the form. Kept off the
+          // floor at 30% because below that the field edges and the helper text
+          // start competing with the background instead of sitting on top of it.
+          // The blur stays, which is what keeps the text legible at this opacity:
+          // it softens what is behind the card rather than hiding it.
+          'relative z-10 w-full max-w-md',
+          'bg-card/34 backdrop-blur-md backdrop-saturate-150',
+          // No outline. `border-0` cancels the border Card applies in its own
+          // base classes, and dropping the inset ring removes the hairline that
+          // was tracing the edge. The depth now comes only from the shadow, so
+          // the panel reads as a lit surface floating over the wash rather than
+          // a box drawn on top of it.
+          'border-0 ring-0 shadow-2xl shadow-black/50',
+        ].join(' ')}
+      >
         <CardHeader className="text-center">
           <div className="flex items-center justify-center mb-4">
-            <svg
-              viewBox="0 0 40 40"
-              className="h-10 w-10 text-primary"
-              fill="none"
-              xmlns="http://www.w3.org/2000/svg"
-            >
-              <rect width="40" height="40" rx="8" fill="currentColor" fillOpacity="0.1" />
-              <path
-                d="M12 20C12 15.5817 15.5817 12 20 12C24.4183 12 28 15.5817 28 20C28 24.4183 24.4183 28 20 28C15.5817 28 12 24.4183 12 20Z"
-                fill="currentColor"
-                fillOpacity="0.2"
-              />
-              <path
-                d="M18 20L20 22L24 18"
-                stroke="currentColor"
-                strokeWidth="2"
-                strokeLinecap="round"
-                strokeLinejoin="round"
-              />
-            </svg>
+            <BrandMark animated className="h-14 w-14" />
           </div>
           <CardTitle className="text-2xl font-bold">Na&apos;jiki Finance</CardTitle>
           <CardDescription>
@@ -154,7 +166,7 @@ export default function LoginPage() {
             </Button>
           </form>
         </CardContent>
-        <CardFooter className="justify-center border-t border-border/30 pt-3">
+        <CardFooter className="justify-center border-0 pt-1">
           <p className="text-[11px] text-muted-foreground font-mono text-center">
             Na&apos;jiki Finance v0.2.0 • Unified Gateway
           </p>

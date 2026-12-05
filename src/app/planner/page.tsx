@@ -1,7 +1,7 @@
 'use client'
 
 import { useState, useEffect, useMemo, useCallback } from 'react'
-import { Navigation } from '@/components/app/navigation'
+import { PageShell } from '@/components/app/page-shell'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { 
@@ -284,20 +284,15 @@ export default function PlannerPage() {
   }
 
   return (
-    <div className="min-h-screen bg-background text-foreground flex flex-col antialiased">
-      <Navigation />
-
-      <main className="flex-1 pt-20 pb-20 px-4 sm:px-6 max-w-xl w-full mx-auto space-y-4">
-        {/* Top Header & History Toggle */}
+    <PageShell
+      title="Discipline"
+      highlight="Tracker"
+      subtitle="Daily habits and execution, organised by date."
+      measure="narrow"
+    >
+      <div className="space-y-4">
         <div className="flex items-center justify-between px-1">
-          <div>
-            <h1 className="text-xl font-bold tracking-tight text-foreground flex items-center gap-2">
-              <span>Discipline Tracker</span>
-            </h1>
-            <p className="text-xs text-muted-foreground mt-0.5">
-              Daily habit and execution tracker with date-based organization.
-            </p>
-          </div>
+          <div />
 
           <div className="flex items-center gap-2">
             <Button
@@ -658,7 +653,7 @@ export default function PlannerPage() {
             )}
           </div>
         )}
-      </main>
-    </div>
+      </div>
+    </PageShell>
   )
 }

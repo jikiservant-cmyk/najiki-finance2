@@ -2,6 +2,20 @@ import type { NextConfig } from "next";
 
 const isNetlify = !!process.env.NETLIFY
 const isVercel = !!process.env.VERCEL
+
+// Origins allowed to frame the dashboard. The localhost entries exist so the
+// dev server and the AI-Studio-style preview harnesses can embed it; shipping
+// them to production would let any page served from the operator's own machine
+// frame a logged-in session. Dev-only, decided at config-parse time.
+const frameAncestors = [
+  "'self'",
+  'https://*.google.com',
+  'https://*.run.app',
+  'https://aistudio.google.com',
+  ...(process.env.NODE_ENV === 'production'
+    ? []
+    : ['http://localhost:*', 'https://localhost:*']),
+].join(' ')
 const nextConfig: NextConfig = {
   distDir: process.env.NODE_ENV === 'development' ? '.next-dev' : '.next',
   // Standalone is for Docker/self-hosted (node .next/standalone/server.js).
@@ -34,6 +48,20 @@ const nextConfig: NextConfig = {
             value: "nosniff",
           },
           {
+            // The dashboard is served over HTTPS only, and this is the header
+            // that tells the browser to remember it. Without it the first
+            // request of a session is downgradable on a hostile network, which
+            // for a finance app means a stolen session cookie rather than a
+            // defaced page.
+            //
+            // `includeSubDomains` is deliberately NOT set: the apex also fronts
+            // partner and webhook hostnames, and committing every subdomain to
+            // HTTPS from a header the app cannot verify is how an unrelated
+            // HTTP-only host becomes unreachable. Add it once that is confirmed.
+            key: "Strict-Transport-Security",
+            value: "max-age=63072000",
+          },
+          {
             key: "Referrer-Policy",
             value: "strict-origin-when-cross-origin",
           },
@@ -59,7 +87,7 @@ const nextConfig: NextConfig = {
               "object-src 'none'",
               "base-uri 'self'",
               "form-action 'self'",
-              "frame-ancestors 'self' https://*.google.com https://*.run.app https://aistudio.google.com http://localhost:* https://localhost:*",
+              `frame-ancestors ${frameAncestors}`,
               "worker-src 'self' blob:",
             ].join('; '),
           },

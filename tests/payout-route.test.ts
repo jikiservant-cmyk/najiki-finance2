@@ -93,12 +93,13 @@ function loadHandler(
     payoutIntent: [],
     payoutTransaction: [],
     payoutNotification: [],
+    payoutRejection: [],
     walletAccount: [walletRow()],
     ledgerEntry: [collectionEntry()],
     ...seed,
   })
 
-  const calls = { sends: 0, notificationSends: 0 }
+  const calls = { sends: 0, notificationSends: 0, rejections: [] as any[] }
 
   const handler = loadTsModule<any>('src/lib/payout-handler.ts', {
     [CORSMODULE]: {
@@ -117,6 +118,16 @@ function loadHandler(
         source: options.credentialSource ?? 'tenant',
         credentials: {},
       }),
+    },
+    // The recorder is loaded for real in `payout-rejections.test.ts`. Here it is
+    // replaced with a spy so a route test can assert *which* refusal was
+    // written without depending on the fake DB understanding Decimal columns.
+    [srcPath('lib/payout-rejections.ts')]: {
+      recordPayoutRejection: async (input: any) => {
+        calls.rejections.push(input)
+        return true
+      },
+      redactRejectionPhone: (raw: string) => raw,
     },
     [srcPath('lib/rate-limit.ts')]: {
       checkRateLimit: async () => ({ ok: true }),
@@ -662,4 +673,146 @@ test('isolation: a tenant with its OWN credentials still pays out normally', asy
   assert.equal(res.status, 200)
   assert.equal(calls.sends, 1, 'a tenant-funded payout is allowed')
   assert.equal(db.rows.walletAccount[0].balanceMinor, 80000n)
+})
+
+// ── Refusals leave an audit trail ───────────────────────────────────────────
+//
+// Every refusal in `handleCreatePayout` returns BEFORE `payoutIntent.create`,
+// which is correct (that table means "the wallet was debited") but used to mean
+// the attempt vanished. A partner could call this endpoint for days and the
+// database held no record of it — which is how a real SACCO integration was
+// debugged by reading source for two days.
+//
+// These tests pin the new contract: a refusal writes `payout_rejections` with
+// the reason, and it still writes NOTHING to the money tables.
+
+test('audit: a platform-credential refusal is recorded with its reason', async () => {
+  const { handler, db, calls } = loadHandler({}, { credentialSource: 'platform' })
+
+  const res = await handler.handleCreatePayout(payoutRequest(validBody))
+  assert.equal(res.status, 409)
+
+  assert.equal(calls.rejections.length, 1, 'the refused attempt must be recorded')
+  const recorded = calls.rejections[0]
+  assert.equal(recorded.code, 'PAYOUT_TENANT_CREDENTIALS_REQUIRED')
+  assert.equal(recorded.reason, 'PLATFORM_CREDENTIALS_REFUSED')
+  assert.equal(recorded.httpStatus, 409)
+  assert.equal(recorded.credentialSource, 'platform')
+  assert.equal(recorded.tenantCode, 'kampala-branch')
+  assert.equal(recorded.tenantId, 'tenant_kla')
+  assert.equal(Number(recorded.amount), 20000)
+  assert.equal(recorded.idempotencyKey, 'idem-route-0001')
+
+  // And still nothing committed.
+  assert.equal(db.rows.payoutIntent.length, 0)
+  assert.equal(db.rows.walletAccount[0].balanceMinor, 100000n)
+})
+
+test('audit: an amount below the floor is recorded before any intent exists', async () => {
+  const { handler, db, calls } = loadHandler()
+
+  // The floor is 500 UGX (50000 minor units). This is the shape a SACCO with a
+  // near-empty wallet hits: refused at bounds, never reaching the create.
+  const res = await handler.handleCreatePayout(
+    payoutRequest({ ...validBody, amount: 100, idempotencyKey: 'idem-below-min' })
+  )
+  const json = await res.json()
+
+  assert.equal(res.status, 400)
+  assert.equal(json.code, 'PAYOUT_BELOW_MINIMUM')
+
+  assert.equal(calls.rejections.length, 1)
+  assert.equal(calls.rejections[0].reason, 'BELOW_MINIMUM')
+  assert.equal(calls.rejections[0].code, 'PAYOUT_BELOW_MINIMUM')
+  assert.equal(calls.rejections[0].httpStatus, 400)
+  assert.equal(Number(calls.rejections[0].amount), 100)
+
+  assert.equal(db.rows.payoutIntent.length, 0, 'no money row for a below-floor request')
+  assert.equal(calls.sends, 0)
+})
+
+test('audit: an unknown tenantCode is recorded even though no tenant row exists', async () => {
+  const { handler, db, calls } = loadHandler()
+
+  const res = await handler.handleCreatePayout(
+    payoutRequest({ ...validBody, tenantCode: 'does-not-exist', idempotencyKey: 'idem-bad-tenant' })
+  )
+
+  assert.equal(res.status, 404)
+  assert.equal(calls.rejections.length, 1)
+  assert.equal(calls.rejections[0].reason, 'UNKNOWN_TENANT')
+  assert.equal(calls.rejections[0].code, 'PAYOUT_UNKNOWN_TENANT')
+  assert.equal(calls.rejections[0].httpStatus, 404)
+  // The bogus code is preserved verbatim — it is the evidence.
+  assert.equal(calls.rejections[0].tenantCode, 'does-not-exist')
+  assert.equal(calls.rejections[0].tenantId ?? null, null, 'no tenant row resolved')
+
+  assert.equal(db.rows.payoutIntent.length, 0)
+})
+
+test('audit: a SUCCESSFUL payout records no rejection', async () => {
+  const { handler, db, calls } = loadHandler()
+
+  const res = await handler.handleCreatePayout(payoutRequest(validBody))
+  assert.equal(res.status, 200)
+
+  assert.equal(calls.rejections.length, 0, 'the happy path must never touch the audit table')
+  assert.equal(db.rows.payoutIntent.length, 1)
+})
+
+test('audit: a failing recorder never changes the caller response', async () => {
+  // The recorder is best-effort by design: an audit write must not be able to
+  // turn a correct refusal into a 500. Simulate the table being unavailable.
+  const db = createFakeDb({
+    application: [APPLICATION],
+    tenant: TENANTS,
+    provider: [PROVIDER],
+    payoutIntent: [],
+    payoutTransaction: [],
+    payoutNotification: [],
+    walletAccount: [walletRow()],
+    ledgerEntry: [collectionEntry()],
+  })
+
+  const handler = loadTsModule<any>('src/lib/payout-handler.ts', {
+    [CORSMODULE]: { paymentCorsHeaders: () => new Response(null, { status: 204 }) },
+    [srcPath('lib/db.ts')]: { db },
+    '@/lib/db': { db },
+    [srcPath('lib/application-auth.ts')]: {
+      findApplicationByApiKey: async (key: string) =>
+        key === APPLICATION.apiKey ? { application: APPLICATION } : null,
+      webhookSecretFromRow: () => 'njk_whsec_test',
+      fallbackSigningSecretsFromRow: () => [],
+    },
+    [srcPath('lib/tenant-credentials.ts')]: {
+      resolveTenantOrPlatformCredentials: async () => ({ source: 'tenant', credentials: {} }),
+    },
+    [srcPath('lib/rate-limit.ts')]: {
+      checkRateLimit: async () => ({ ok: true }),
+      clientIdentifier: () => '127.0.0.1',
+    },
+    [srcPath('lib/providers/index.ts')]: {
+      getPaymentProvider: () => ({ async sendPayout() { return { success: true, status: 'processing', providerPayoutId: 'LP_X' } } }),
+      getPayoutProviders: () => ['livepay'],
+      isPayoutCapable: (code: string) => code === 'livepay',
+      providerDisplayName: (code: string) => (code === 'livepay' ? 'LivePay' : code),
+    },
+    [srcPath('lib/safe-fetch.ts')]: {
+      safeFetch: async () => new Response('{"ok":true}', { status: 200 }),
+      validateSafeUrl: async (url: string) => new URL(url),
+    },
+    [srcPath('lib/payout-rejections.ts')]: {
+      // The recorder swallows its own failures; this mimics the same contract.
+      recordPayoutRejection: async () => false,
+      redactRejectionPhone: (raw: string) => raw,
+    },
+  })
+
+  const res = await handler.handleCreatePayout(
+    payoutRequest({ ...validBody, amount: 100, idempotencyKey: 'idem-recorder-down' })
+  )
+
+  assert.equal(res.status, 400, 'the refusal the caller sees is unchanged')
+  const json = await res.json()
+  assert.equal(json.code, 'PAYOUT_BELOW_MINIMUM')
 })

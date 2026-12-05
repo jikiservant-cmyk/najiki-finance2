@@ -50,6 +50,9 @@ const TABLE_NAMES = [
   'payoutIntent',
   'payoutTransaction',
   'payoutNotification',
+  // Refusals recorded before any money was committed. Write-only from the
+  // handler's point of view; the tests read it back to assert the audit trail.
+  'payoutRejection',
 ] as const
 
 /**

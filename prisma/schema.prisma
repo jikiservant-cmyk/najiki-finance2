@@ -52,6 +52,7 @@ model Application {
   smsMessages           SmsMessage[]
   payoutIntents         PayoutIntent[]
   payoutNotifications   PayoutNotification[]
+  payoutRejections      PayoutRejection[]
 
   @@map("applications")
   @@schema("public")
@@ -153,6 +154,7 @@ model Tenant {
   tenantProviderConfigs TenantProviderConfig[]
   wallets               WalletAccount[]
   payoutIntents         PayoutIntent[]
+  payoutRejections      PayoutRejection[]
 
   @@unique([applicationId, code])
   @@map("tenants")
@@ -464,6 +466,75 @@ model PayoutTransaction {
   @@index([payoutIntentId])
   @@index([createdAt])
   @@map("payout_transactions")
+  @@schema("public")
+}
+
+/// A payout attempt the gateway refused BEFORE any money was committed.
+///
+/// Why this table exists
+/// ---------------------
+/// `handleCreatePayout` refuses a request in several places — unknown tenant,
+/// missing/disowned credentials, amount outside the floor/ceiling — and every
+/// one of them returns before `payout_intents.create`. That ordering is correct
+/// (nothing was committed, so nothing belongs in the money table), but it left
+/// the *attempt* invisible: a partner could call the endpoint for days and the
+/// database held no record that they had ever tried.
+///
+/// That is not hypothetical. A SACCO spent two days reporting that withdrawals
+/// "did nothing" while `payout_intents` contained a single platform row; the
+/// refusal being returned to it was never persisted anywhere, so the only way
+/// to find the cause was to read the source.
+///
+/// This table records the attempt and the reason, so the next refusal answers
+/// its own question:
+///
+///     SELECT reason, detail, created_at FROM payout_rejections
+///      ORDER BY created_at DESC LIMIT 20;
+///
+/// It is deliberately NOT a `PayoutIntent` with a `rejected` status: that table
+/// carries wallet, ledger and notification relations, and a row there must mean
+/// "money was committed". A refusal is an HTTP-level fact about a request, not
+/// a financial record.
+///
+/// Never written on the success path. Never blocks a payout: recording is
+/// best-effort, because an audit row must not be able to turn a correct refusal
+/// into a 500.
+model PayoutRejection {
+  id            String       @id @default(cuid())
+  applicationId String       @map("application_id")
+  application   Application  @relation(fields: [applicationId], references: [id])
+
+  /// Set only when the tenant resolved. A 404 UNKNOWN_TENANT has no tenant row.
+  tenantId   String? @map("tenant_id")
+  tenant     Tenant? @relation(fields: [tenantId], references: [id])
+  /// The code the caller asked for, verbatim — including a bogus one.
+  tenantCode String? @map("tenant_code")
+
+  /// HTTP status returned to the caller.
+  httpStatus Int    @map("http_status")
+  /// Error code from the response body (`PAYOUT_TENANT_CREDENTIALS_REQUIRED`).
+  code       String
+  /// Machine-readable cause, stable across releases.
+  reason     String
+  /// Human-readable one-liner, same text the caller received.
+  detail     String
+
+  /// Request facts, captured while they are still true. Null when unreadable.
+  amount         Decimal? @db.Decimal(14, 2)
+  currency       String?
+  phoneNumber    String?  @map("phone_number")
+  idempotencyKey String?  @map("idempotency_key")
+  /// Which account would have funded it: `tenant` | `platform` | `platform-env`.
+  credentialSource String? @map("credential_source")
+  /// Where in the handler it stopped, e.g. `payout-handler:312`.
+  stage            String?
+
+  createdAt DateTime @default(now()) @map("created_at")
+
+  @@index([applicationId, createdAt])
+  @@index([tenantId, createdAt])
+  @@index([code, createdAt])
+  @@map("payout_rejections")
   @@schema("public")
 }
 

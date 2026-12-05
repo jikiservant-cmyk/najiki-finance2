@@ -27,7 +27,7 @@
  * it.
  */
 
-import { createHmac } from 'crypto'
+import { createHmac, timingSafeEqual } from 'crypto'
 
 /** Header carrying the signed timestamp. */
 export const NOTIFICATION_TIMESTAMP_HEADER = 'X-Najiki-Timestamp'
@@ -94,5 +94,18 @@ export function verifyNotificationSignature(input: {
     .update(`${ts}.${payloadString}`)
     .digest('hex')}`
 
-  return expected === signature
+  // Constant-time: a byte-by-byte `===` short-circuits at the first difference,
+  // which leaks how much of a forged signature was correct. This path signs and
+  // verifies outbound notifications rather than authenticating inbound calls, so
+  // it was never the app's front door — but it is the same primitive the rest of
+  // the codebase already uses, and there is no reason for one path to be weaker.
+  //
+  // Compared inline rather than via `@/lib/api-keys`: this module is deliberately
+  // dependency-free (no alias, no database, no Next runtime) so it can be loaded
+  // by the test runner directly. `timingSafeEqual` throws on a length mismatch,
+  // so the lengths are checked first — they are not secret.
+  const expectedBytes = Buffer.from(expected, 'utf8')
+  const suppliedBytes = Buffer.from(String(signature), 'utf8')
+  if (expectedBytes.length !== suppliedBytes.length) return false
+  return timingSafeEqual(expectedBytes, suppliedBytes)
 }

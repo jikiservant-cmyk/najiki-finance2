@@ -1,9 +1,11 @@
 'use client'
 
 import { useCallback, useEffect, useState } from 'react'
-import { Navigation } from '@/components/app/navigation'
-import { FloatingGeometry } from '@/components/app/floating-geometry'
-import { CursorTrail } from '@/components/app/cursor-trail'
+import { PageShell } from '@/components/app/page-shell'
+import { StatCard, StatGrid } from '@/components/app/stat-card'
+import { StatusBadge } from '@/components/app/status-badge'
+import { Button } from '@/components/ui/button'
+import { RefreshCw } from 'lucide-react'
 
 interface WalletRow {
   walletId: string
@@ -64,13 +66,6 @@ const fmtDate = (d: string | Date | undefined | null) => {
   )
 }
 
-const statusColors: Record<string, string> = {
-  success: 'bg-emerald-500/15 text-emerald-400 border border-emerald-500/20',
-  pending: 'bg-amber-500/15 text-amber-400 border border-amber-500/20',
-  processing: 'bg-sky-500/15 text-sky-400 border border-sky-500/20',
-  failed: 'bg-red-500/15 text-red-400 border border-red-500/20',
-}
-
 export default function PayoutsPage() {
   const [data, setData] = useState<PayoutDashboardData | null>(null)
   const [loading, setLoading] = useState(true)
@@ -105,38 +100,39 @@ export default function PayoutsPage() {
   const currency = data?.currency ?? 'UGX'
 
   return (
-    <main className="min-h-screen relative">
-      <FloatingGeometry />
-      <CursorTrail />
-      <Navigation />
-      <div className="pt-14">
-        <div className="px-6 md:px-16 lg:px-24 pt-8 pb-4">
-          <div className="flex flex-col md:flex-row md:items-end md:justify-between gap-4">
-            <div>
-              <h1 className="text-3xl md:text-4xl font-black tracking-tight">Withdrawals</h1>
-              <p className="text-sm text-foreground/40 mt-1">
-                Send-money requests and the tenant wallets they were paid out of
-              </p>
-            </div>
-            <div className="flex flex-wrap gap-4 text-sm font-mono">
-              <span className="text-foreground/40">{filtered.length} results</span>
-              <span className="text-foreground/20">|</span>
-              <span className="text-accent/70">{fmt(totalFiltered, currency)}</span>
-              <span className="text-foreground/20">|</span>
-              <span className="text-green-400/70">{data?.statusCounts?.success ?? 0} paid out</span>
-              <button
-                onClick={load}
-                className="text-foreground/50 hover:text-accent underline underline-offset-4"
-                type="button"
-              >
-                refresh
-              </button>
-            </div>
-          </div>
-        </div>
+    <PageShell
+      title="Send-"
+      highlight="Money"
+      subtitle="Withdrawal requests and the tenant wallets they were paid out of."
+      actions={
+        <Button variant="outline" size="sm" onClick={load} className="gap-2">
+          <RefreshCw className="w-4 h-4" /> Refresh
+        </Button>
+      }
+    >
+      <div className="space-y-4">
+
+        <StatGrid>
+          <StatCard label="Withdrawals" value={String(filtered.length)} sub="in view" delay={0} />
+          <StatCard label="Value" value={fmt(totalFiltered, currency)} sub="total requested" delay={0.06} />
+          <StatCard
+            label="Paid out"
+            value={String(data?.statusCounts?.success ?? 0)}
+            sub="settled successfully"
+            accent="#4ade80"
+            delay={0.12}
+          />
+          <StatCard
+            label="Needs review"
+            value={String((data?.ambiguousPayoutCount ?? 0) + (data?.unbackedPayoutCount ?? 0))}
+            sub="ambiguous or unbacked"
+            accent={(data?.ambiguousPayoutCount ?? 0) + (data?.unbackedPayoutCount ?? 0) > 0 ? '#fbbf24' : undefined}
+            delay={0.18}
+          />
+        </StatGrid>
 
         {(error || (data && (data.unbackedPayoutCount > 0 || data.ambiguousPayoutCount > 0))) && (
-          <div className="px-6 md:px-16 lg:px-24 py-2 space-y-2">
+          <div className="space-y-2">
             {error && (
               <div className="border border-red-500/30 bg-red-500/10 px-4 py-3 text-sm text-red-300 font-mono">
                 Could not load withdrawals: {error}
@@ -157,12 +153,12 @@ export default function PayoutsPage() {
           </div>
         )}
 
-        <div className="px-6 md:px-16 lg:px-24 py-4">
+        <div className="pt-1">
           <div className="flex flex-wrap gap-3">
             <select
               value={filterStatus}
               onChange={(e) => setFilterStatus(e.target.value)}
-              className="bg-card border border-foreground/10 px-3 py-2 text-xs font-mono text-foreground/60 focus:border-accent focus:outline-none"
+              className="bg-card border border-border/60 rounded-lg px-3 py-2 text-xs font-mono text-foreground/60 focus:border-primary/60 focus:outline-none"
             >
               <option value="ALL">ALL STATUSES</option>
               {['pending', 'processing', 'success', 'failed'].map((s) => (
@@ -175,8 +171,8 @@ export default function PayoutsPage() {
         </div>
 
         {/* Wallet balances */}
-        <div className="px-6 md:px-16 lg:px-24 py-4">
-          <h2 className="text-xs font-mono uppercase tracking-widest text-foreground/40 mb-3">
+        <div>
+          <h2 className="text-xs font-mono uppercase tracking-[0.2em] text-foreground/40 mb-3">
             Tenant wallets
           </h2>
           {loading && <p className="text-sm text-foreground/40 font-mono">loading…</p>}
@@ -187,7 +183,7 @@ export default function PayoutsPage() {
           )}
           <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3">
             {(data?.wallets ?? []).map((wallet) => (
-              <div key={wallet.walletId} className="border border-foreground/10 bg-card/60 p-4">
+              <div key={wallet.walletId} className="bg-card border border-border/50 rounded-xl p-4">
                 <div className="flex items-baseline justify-between gap-2">
                   <span className="text-sm font-semibold truncate">
                     {wallet.tenantName ?? wallet.tenantCode ?? 'Tenant'}
@@ -212,14 +208,14 @@ export default function PayoutsPage() {
         </div>
 
         {/* Withdrawals */}
-        <div className="px-6 md:px-16 lg:px-24 py-4 pb-24">
-          <h2 className="text-xs font-mono uppercase tracking-widest text-foreground/40 mb-3">
+        <div>
+          <h2 className="text-xs font-mono uppercase tracking-[0.2em] text-foreground/40 mb-3">
             Withdrawal requests
           </h2>
-          <div className="overflow-x-auto border border-foreground/10">
+          <div className="overflow-x-auto bg-card border border-border/50 rounded-xl">
             <table className="w-full text-sm">
               <thead>
-                <tr className="text-[10px] font-mono uppercase tracking-widest text-foreground/40 border-b border-foreground/10">
+                <tr className="text-[10px] font-mono uppercase tracking-[0.2em] text-foreground/40 border-b border-border/50">
                   <th className="text-left px-3 py-2">Reference</th>
                   <th className="text-left px-3 py-2">Tenant</th>
                   <th className="text-right px-3 py-2">Amount</th>
@@ -253,13 +249,7 @@ export default function PayoutsPage() {
                       )}
                     </td>
                     <td className="px-3 py-2">
-                      <span
-                        className={`text-[10px] font-mono uppercase px-2 py-0.5 rounded-sm ${
-                          statusColors[p.status] ?? 'bg-zinc-500/15 text-zinc-400 border border-zinc-500/20'
-                        }`}
-                      >
-                        {p.status}
-                      </span>
+                      <StatusBadge status={p.status} size="sm" className="uppercase" />
                       {p.ambiguous && (
                         <span className="ml-2 text-[9px] font-mono uppercase text-sky-400">ambiguous</span>
                       )}
@@ -284,6 +274,6 @@ export default function PayoutsPage() {
           </div>
         </div>
       </div>
-    </main>
+    </PageShell>
   )
 }
