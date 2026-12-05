@@ -83,14 +83,19 @@ export default function RootLayout({
           className="splash-bg fixed inset-0 z-[99999] flex flex-col items-center justify-center cursor-pointer select-none"
         >
           <div className="splash-icon">
-            <svg viewBox="0 0 100 100" fill="none" xmlns="http://www.w3.org/2000/svg" className="w-full h-full">
+            {/* The app mark. Same sprout and coin as the tab icon and the header,
+                at the size the splash can carry it. */}
+            <svg viewBox="0 0 100 100" fill="none" xmlns="http://www.w3.org/2000/svg" className="w-full h-full" aria-hidden="true">
+              <circle cx="50" cy="60" r="26" fill="oklch(0.72 0.19 155)" />
+              <circle cx="50" cy="60" r="20.5" fill="none" stroke="oklch(0.14 0.02 155)" strokeOpacity="0.26" strokeWidth="1.6" />
               <path
-                d="M40 80 V25 C40 15, 60 15, 60 30 C60 45, 40 45, 40 45"
-                stroke="oklch(0.72 0.19 155)"
-                strokeWidth="4"
+                d="M48.5 56 C47.6 47, 47 41, 45.6 35"
+                stroke="oklch(0.95 0.01 140)"
+                strokeWidth="3.6"
                 strokeLinecap="round"
-                strokeLinejoin="round"
               />
+              <path d="M46.2 39.5 C39 39.6, 33.4 35.2, 32.8 28.4 C39.6 27.9, 45 32.8, 46.2 39.5 Z" fill="oklch(0.95 0.01 140)" />
+              <path d="M47.2 35.4 C48.1 28.6, 53.4 23.9, 60.4 23.9 C59.4 31, 54.2 35.4, 47.2 35.4 Z" fill="oklch(0.95 0.01 140)" />
             </svg>
           </div>
           <h1 className="splash-title">Najiki</h1>

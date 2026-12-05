@@ -48,14 +48,14 @@ export function Navigation() {
               transition={{ delay: 0.4, duration: 0.5, type: 'spring', stiffness: 200 }}
               className="w-8 h-8 rounded-lg bg-primary/15 border border-primary/30 flex items-center justify-center p-1.5"
             >
-              <svg viewBox="0 0 100 100" fill="none" className="w-full h-full" xmlns="http://www.w3.org/2000/svg">
-                <path
-                  d="M40 80 V25 C40 15, 60 15, 60 30 C60 45, 40 45, 40 45"
-                  stroke="oklch(0.72 0.19 155)"
-                  strokeWidth="8"
-                  strokeLinecap="round"
-                  strokeLinejoin="round"
-                />
+              {/* The app mark, cut down to what survives at 20px. Same sprout and
+                  same coin as the installed icon, so the tab, the header and the
+                  home screen show one identity rather than three. */}
+              <svg viewBox="0 0 100 100" fill="none" className="w-full h-full" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+                <circle cx="50" cy="60" r="24" fill="oklch(0.72 0.19 155)" />
+                <path d="M50 56 C49 47, 48.5 41, 47 35" stroke="currentColor" strokeWidth="4.5" strokeLinecap="round" className="text-background" />
+                <path d="M47.5 39 C40 39, 34 34.5, 33.5 27.5 C40.5 27, 46 32, 47.5 39 Z" fill="currentColor" className="text-foreground" />
+                <path d="M48.5 35 C49.5 28, 55 23.5, 62 23.5 C61 30.5, 55.5 35, 48.5 35 Z" fill="currentColor" className="text-foreground" />
               </svg>
             </motion.div>
             <motion.span
