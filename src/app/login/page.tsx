@@ -79,15 +79,17 @@ export default function LoginPage() {
 
       <Card
         className={[
-          // 46%: light enough that the wash and the drifting symbols are clearly
-          // present through the card, still opaque enough that body text holds
-          // its contrast. 62% read as "nearly solid"; below ~40% the text starts
-          // competing with what is behind it.
+          // 34%: the panel is now unmistakably glass — the wash reads through it
+          // and the drifting symbols are visible behind the form. Kept off the
+          // floor at 30% because below that the field edges and the helper text
+          // start competing with the background instead of sitting on top of it.
+          // The blur stays, which is what keeps the text legible at this opacity:
+          // it softens what is behind the card rather than hiding it.
           'relative z-10 w-full max-w-md',
-          'bg-card/46 backdrop-blur-lg backdrop-saturate-150',
+          'bg-card/34 backdrop-blur-md backdrop-saturate-150',
           // A hairline of light along the top edge — the thing that separates
           // frosted glass from a rectangle with reduced opacity.
-          'border-white/12 ring-1 ring-inset ring-white/6',
+          'border-white/14 ring-1 ring-inset ring-white/6',
           'shadow-2xl shadow-black/50',
         ].join(' ')}
       >
