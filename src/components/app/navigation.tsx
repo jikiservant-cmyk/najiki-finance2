@@ -52,11 +52,19 @@ export function Navigation() {
                   same coin as the installed icon, so the tab, the header and the
                   home screen show one identity rather than three. */}
               <svg viewBox="0 0 100 100" fill="none" className="w-full h-full" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
-                <circle cx="50" cy="60" r="24" fill="oklch(0.72 0.19 155)" />
-                <path d="M50 56 C49 47, 48.5 41, 47 35" stroke="currentColor" strokeWidth="4.5" strokeLinecap="round" className="text-background" />
-                <path d="M47.5 39 C40 39, 34 34.5, 33.5 27.5 C40.5 27, 46 32, 47.5 39 Z" fill="currentColor" className="text-foreground" />
-                <path d="M48.5 35 C49.5 28, 55 23.5, 62 23.5 C61 30.5, 55.5 35, 48.5 35 Z" fill="currentColor" className="text-foreground" />
-              </svg>
+              <circle cx="50" cy="48" r="27" fill="#37aee6" />
+              <g transform="rotate(-20 50 48)">
+                <ellipse cx="50" cy="48" rx="42" ry="15" fill="none" stroke="#a8dd35" strokeWidth="2.6" />
+              </g>
+              <circle cx="17" cy="60" r="3.4" fill="#a8dd35" />
+              <circle cx="84" cy="33" r="3.4" fill="#a8dd35" />
+              <circle cx="40" cy="49" r="10.5" fill="#ffffff" />
+              <circle cx="60" cy="49" r="10.5" fill="#ffffff" />
+              <circle cx="41.5" cy="50.5" r="5.6" fill="#0c2033" />
+              <circle cx="61.5" cy="50.5" r="5.6" fill="#0c2033" />
+              <circle cx="39.6" cy="47.5" r="2" fill="#ffffff" />
+              <circle cx="59.6" cy="47.5" r="2" fill="#ffffff" />
+            </svg>
             </motion.div>
             <motion.span
               initial={{ opacity: 0, x: -10 }}

@@ -88,25 +88,20 @@ export default function LoginPage() {
       >
         <CardHeader className="text-center">
           <div className="flex items-center justify-center mb-4">
-            <svg
-              viewBox="0 0 40 40"
-              className="h-10 w-10 text-primary"
-              fill="none"
-              xmlns="http://www.w3.org/2000/svg"
-            >
-              <rect width="40" height="40" rx="8" fill="currentColor" fillOpacity="0.1" />
-              <path
-                d="M12 20C12 15.5817 15.5817 12 20 12C24.4183 12 28 15.5817 28 20C28 24.4183 24.4183 28 20 28C15.5817 28 12 24.4183 12 20Z"
-                fill="currentColor"
-                fillOpacity="0.2"
-              />
-              <path
-                d="M18 20L20 22L24 18"
-                stroke="currentColor"
-                strokeWidth="2"
-                strokeLinecap="round"
-                strokeLinejoin="round"
-              />
+            {/* The Na'jiki brain, the same character as the app icon and the splash. */}
+            <svg viewBox="0 0 100 100" fill="none" className="h-14 w-14" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+              <circle cx="50" cy="48" r="27" fill="#37aee6" />
+              <g transform="rotate(-20 50 48)">
+                <ellipse cx="50" cy="48" rx="42" ry="15" fill="none" stroke="#a8dd35" strokeWidth="2.6" />
+              </g>
+              <circle cx="17" cy="60" r="3.4" fill="#a8dd35" />
+              <circle cx="84" cy="33" r="3.4" fill="#a8dd35" />
+              <circle cx="40" cy="49" r="10.5" fill="#ffffff" />
+              <circle cx="60" cy="49" r="10.5" fill="#ffffff" />
+              <circle cx="41.5" cy="50.5" r="5.6" fill="#0c2033" />
+              <circle cx="61.5" cy="50.5" r="5.6" fill="#0c2033" />
+              <circle cx="39.6" cy="47.5" r="2" fill="#ffffff" />
+              <circle cx="59.6" cy="47.5" r="2" fill="#ffffff" />
             </svg>
           </div>
           <CardTitle className="text-2xl font-bold">Na&apos;jiki Finance</CardTitle>

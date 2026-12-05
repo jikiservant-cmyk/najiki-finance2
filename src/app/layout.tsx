@@ -86,16 +86,18 @@ export default function RootLayout({
             {/* The app mark. Same sprout and coin as the tab icon and the header,
                 at the size the splash can carry it. */}
             <svg viewBox="0 0 100 100" fill="none" xmlns="http://www.w3.org/2000/svg" className="w-full h-full" aria-hidden="true">
-              <circle cx="50" cy="60" r="26" fill="oklch(0.72 0.19 155)" />
-              <circle cx="50" cy="60" r="20.5" fill="none" stroke="oklch(0.14 0.02 155)" strokeOpacity="0.26" strokeWidth="1.6" />
-              <path
-                d="M48.5 56 C47.6 47, 47 41, 45.6 35"
-                stroke="oklch(0.95 0.01 140)"
-                strokeWidth="3.6"
-                strokeLinecap="round"
-              />
-              <path d="M46.2 39.5 C39 39.6, 33.4 35.2, 32.8 28.4 C39.6 27.9, 45 32.8, 46.2 39.5 Z" fill="oklch(0.95 0.01 140)" />
-              <path d="M47.2 35.4 C48.1 28.6, 53.4 23.9, 60.4 23.9 C59.4 31, 54.2 35.4, 47.2 35.4 Z" fill="oklch(0.95 0.01 140)" />
+              <circle cx="50" cy="48" r="27" fill="#37aee6" />
+              <g transform="rotate(-20 50 48)">
+                <ellipse cx="50" cy="48" rx="42" ry="15" fill="none" stroke="#a8dd35" strokeWidth="2.6" />
+              </g>
+              <circle cx="17" cy="60" r="3.4" fill="#a8dd35" />
+              <circle cx="84" cy="33" r="3.4" fill="#a8dd35" />
+              <circle cx="40" cy="49" r="10.5" fill="#ffffff" />
+              <circle cx="60" cy="49" r="10.5" fill="#ffffff" />
+              <circle cx="41.5" cy="50.5" r="5.6" fill="#0c2033" />
+              <circle cx="61.5" cy="50.5" r="5.6" fill="#0c2033" />
+              <circle cx="39.6" cy="47.5" r="2" fill="#ffffff" />
+              <circle cx="59.6" cy="47.5" r="2" fill="#ffffff" />
             </svg>
           </div>
           <h1 className="splash-title">Najiki</h1>
