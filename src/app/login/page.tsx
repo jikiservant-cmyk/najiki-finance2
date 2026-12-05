@@ -11,6 +11,7 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle, CardFooter }
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { Loader2, AlertCircle, Info } from 'lucide-react'
 import { FloatingGeometry } from '@/components/app/floating-geometry'
+import { BrandMark } from '@/components/app/brand-mark'
 
 export default function LoginPage() {
   const [email, setEmail] = useState('')
@@ -73,36 +74,26 @@ export default function LoginPage() {
           looks identical to an opaque one. */}
       <div
         aria-hidden="true"
-        className="pointer-events-none absolute inset-0 z-0 bg-[radial-gradient(ellipse_at_50%_0%,oklch(0.72_0.19_155/0.13),transparent_62%)]"
+        className="pointer-events-none absolute inset-0 z-0 bg-[radial-gradient(ellipse_at_50%_0%,oklch(0.72_0.19_155/0.20),transparent_62%)]"
       />
 
       <Card
         className={[
-          // Translucency, tuned to read as glass and not as a filtered photocopy:
-          // 62% card over the wash, with a real backdrop blur so the symbols
-          // behind soften instead of showing through as literal shapes.
+          // 46%: light enough that the wash and the drifting symbols are clearly
+          // present through the card, still opaque enough that body text holds
+          // its contrast. 62% read as "nearly solid"; below ~40% the text starts
+          // competing with what is behind it.
           'relative z-10 w-full max-w-md',
-          'bg-card/62 backdrop-blur-xl backdrop-saturate-150',
-          'border-border/60 shadow-2xl shadow-black/40',
+          'bg-card/46 backdrop-blur-lg backdrop-saturate-150',
+          // A hairline of light along the top edge — the thing that separates
+          // frosted glass from a rectangle with reduced opacity.
+          'border-white/12 ring-1 ring-inset ring-white/6',
+          'shadow-2xl shadow-black/50',
         ].join(' ')}
       >
         <CardHeader className="text-center">
           <div className="flex items-center justify-center mb-4">
-            {/* The Na'jiki brain, the same character as the app icon and the splash. */}
-            <svg viewBox="0 0 100 100" fill="none" className="h-14 w-14" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
-              <circle cx="50" cy="48" r="27" fill="#37aee6" />
-              <g transform="rotate(-20 50 48)">
-                <ellipse cx="50" cy="48" rx="42" ry="15" fill="none" stroke="#a8dd35" strokeWidth="2.6" />
-              </g>
-              <circle cx="17" cy="60" r="3.4" fill="#a8dd35" />
-              <circle cx="84" cy="33" r="3.4" fill="#a8dd35" />
-              <circle cx="40" cy="49" r="10.5" fill="#ffffff" />
-              <circle cx="60" cy="49" r="10.5" fill="#ffffff" />
-              <circle cx="41.5" cy="50.5" r="5.6" fill="#0c2033" />
-              <circle cx="61.5" cy="50.5" r="5.6" fill="#0c2033" />
-              <circle cx="39.6" cy="47.5" r="2" fill="#ffffff" />
-              <circle cx="59.6" cy="47.5" r="2" fill="#ffffff" />
-            </svg>
+            <BrandMark animated className="h-14 w-14" />
           </div>
           <CardTitle className="text-2xl font-bold">Na&apos;jiki Finance</CardTitle>
           <CardDescription>

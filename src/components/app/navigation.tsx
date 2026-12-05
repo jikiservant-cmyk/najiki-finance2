@@ -7,6 +7,7 @@ import { motion, AnimatePresence } from 'framer-motion'
 import { createClient } from '@/lib/supabase-client'
 import { LogOut } from 'lucide-react'
 import { Button } from '@/components/ui/button'
+import { BrandMark } from '@/components/app/brand-mark'
 
 const navItems = [
   { href: '/', label: 'Dashboard' },
@@ -48,23 +49,7 @@ export function Navigation() {
               transition={{ delay: 0.4, duration: 0.5, type: 'spring', stiffness: 200 }}
               className="w-8 h-8 rounded-lg bg-primary/15 border border-primary/30 flex items-center justify-center p-1.5"
             >
-              {/* The app mark, cut down to what survives at 20px. Same sprout and
-                  same coin as the installed icon, so the tab, the header and the
-                  home screen show one identity rather than three. */}
-              <svg viewBox="0 0 100 100" fill="none" className="w-full h-full" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
-              <circle cx="50" cy="48" r="27" fill="#37aee6" />
-              <g transform="rotate(-20 50 48)">
-                <ellipse cx="50" cy="48" rx="42" ry="15" fill="none" stroke="#a8dd35" strokeWidth="2.6" />
-              </g>
-              <circle cx="17" cy="60" r="3.4" fill="#a8dd35" />
-              <circle cx="84" cy="33" r="3.4" fill="#a8dd35" />
-              <circle cx="40" cy="49" r="10.5" fill="#ffffff" />
-              <circle cx="60" cy="49" r="10.5" fill="#ffffff" />
-              <circle cx="41.5" cy="50.5" r="5.6" fill="#0c2033" />
-              <circle cx="61.5" cy="50.5" r="5.6" fill="#0c2033" />
-              <circle cx="39.6" cy="47.5" r="2" fill="#ffffff" />
-              <circle cx="59.6" cy="47.5" r="2" fill="#ffffff" />
-            </svg>
+              <BrandMark animated className="h-full w-full" />
             </motion.div>
             <motion.span
               initial={{ opacity: 0, x: -10 }}

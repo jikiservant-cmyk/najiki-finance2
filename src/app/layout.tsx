@@ -14,6 +14,7 @@ import { GeistMono } from "geist/font/mono";
 import "./globals.css";
 import { Toaster } from "@/components/ui/toaster";
 import { PwaRegistrar } from "@/components/pwa-registrar";
+import { BrandMark } from '@/components/app/brand-mark'
 
 const geistSans = GeistSans;
 const geistMono = GeistMono;
@@ -83,22 +84,7 @@ export default function RootLayout({
           className="splash-bg fixed inset-0 z-[99999] flex flex-col items-center justify-center cursor-pointer select-none"
         >
           <div className="splash-icon">
-            {/* The app mark. Same sprout and coin as the tab icon and the header,
-                at the size the splash can carry it. */}
-            <svg viewBox="0 0 100 100" fill="none" xmlns="http://www.w3.org/2000/svg" className="w-full h-full" aria-hidden="true">
-              <circle cx="50" cy="48" r="27" fill="#37aee6" />
-              <g transform="rotate(-20 50 48)">
-                <ellipse cx="50" cy="48" rx="42" ry="15" fill="none" stroke="#a8dd35" strokeWidth="2.6" />
-              </g>
-              <circle cx="17" cy="60" r="3.4" fill="#a8dd35" />
-              <circle cx="84" cy="33" r="3.4" fill="#a8dd35" />
-              <circle cx="40" cy="49" r="10.5" fill="#ffffff" />
-              <circle cx="60" cy="49" r="10.5" fill="#ffffff" />
-              <circle cx="41.5" cy="50.5" r="5.6" fill="#0c2033" />
-              <circle cx="61.5" cy="50.5" r="5.6" fill="#0c2033" />
-              <circle cx="39.6" cy="47.5" r="2" fill="#ffffff" />
-              <circle cx="59.6" cy="47.5" r="2" fill="#ffffff" />
-            </svg>
+            <BrandMark animated className="h-full w-full" />
           </div>
           <h1 className="splash-title">Najiki</h1>
           <p className="splash-tagline">Because every name matters.</p>

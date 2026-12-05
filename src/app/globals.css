@@ -345,3 +345,74 @@
 }
 
 
+
+/* ── Na'jiki brand mark ────────────────────────────────────────────────────
+   CSS-only so the mark can stay a server component. Every rule is scoped under
+   .nj-mark--animated, so a static BrandMark is genuinely static. */
+
+.nj-mark {
+  display: block;
+  overflow: visible;
+}
+
+.nj-mark .nj-orbit-signal {
+  stroke-dasharray: 26 190;
+  stroke-dashoffset: 0;
+  opacity: 0;
+}
+
+.nj-mark--animated .nj-float {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: nj-float 5.2s ease-in-out infinite;
+}
+
+/* The travelling spark. Offsetting the dash walks the bright segment around the
+   ellipse; the path has no fill so it traces the same ring the static stroke
+   already draws. */
+.nj-mark--animated .nj-orbit-signal {
+  opacity: 1;
+  animation: nj-orbit 4.8s linear infinite;
+}
+
+/* Blink: a fast squash, then a long rest. Blinking on a round number looks
+   mechanical, so the cycle is 6.1s and the eyes are open for ~92% of it. */
+.nj-mark--animated .nj-eyes {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: nj-blink 6.1s ease-in-out infinite;
+}
+
+@keyframes nj-float {
+  0%, 100% { transform: translateY(0) rotate(0deg); }
+  50%      { transform: translateY(-2.4%) rotate(-1.1deg); }
+}
+
+@keyframes nj-orbit {
+  0%   { stroke-dashoffset: 0; }
+  100% { stroke-dashoffset: -216; }
+}
+
+@keyframes nj-blink {
+  /* Never collapses all the way. A true scaleY(0) turns both eyes into one thin
+     line, which reads as a rendering glitch rather than a blink — a real blink
+     keeps a sliver of eye visible, so the closed frame holds at 0.14. The
+     asymmetry in the timings (fast close, slightly slower open) is what makes it
+     look organic instead of like a toggle. */
+  0%, 88%, 100% { transform: scaleY(1); }
+  90.5%         { transform: scaleY(0.14); }
+  93%           { transform: scaleY(1); }
+}
+
+/* Motion is decoration here, not information — if someone has asked their
+   system for less, give them the still mark. */
+@media (prefers-reduced-motion: reduce) {
+  .nj-mark--animated .nj-float,
+  .nj-mark--animated .nj-orbit-signal,
+  .nj-mark--animated .nj-eyes {
+    animation: none;
+  }
+  .nj-mark--animated .nj-orbit-signal {
+    opacity: 0;
+  }
+}
