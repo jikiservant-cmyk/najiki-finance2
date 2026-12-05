@@ -311,9 +311,14 @@
 }
 
 .splash-tagline {
-  margin-top: 6px;
+  margin-top: 8px;
   color: oklch(0.58 0.03 150);
-  font-size: 14px;
+  font-size: 13px;
+  /* "Create. Connect. Evolve." is three beats, so it wants air between the
+     words rather than to read as a sentence. The slight tracking is what makes
+     it land as a motto instead of a caption. */
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
 }
 
 .splash-bg {

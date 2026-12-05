@@ -86,8 +86,8 @@ export default function RootLayout({
           <div className="splash-icon">
             <BrandMark animated className="h-full w-full" />
           </div>
-          <h1 className="splash-title">Najiki</h1>
-          <p className="splash-tagline">Because every name matters.</p>
+          <h1 className="splash-title">Na&apos;jiki Tech Agency</h1>
+          <p className="splash-tagline">Create. Connect. Evolve.</p>
         </div>
         {children}
         <Toaster />
