@@ -10,6 +10,7 @@ import { Label } from '@/components/ui/label'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle, CardFooter } from '@/components/ui/card'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { Loader2, AlertCircle, Info } from 'lucide-react'
+import { FloatingGeometry } from '@/components/app/floating-geometry'
 
 export default function LoginPage() {
   const [email, setEmail] = useState('')
@@ -62,8 +63,29 @@ export default function LoginPage() {
   }
 
   return (
-    <div className="min-h-screen flex items-center justify-center bg-background px-4 py-8">
-      <Card className="w-full max-w-md shadow-lg border-border/60">
+    <div className="relative min-h-screen flex items-center justify-center overflow-hidden bg-background px-4 py-8">
+      {/* Same drifting currency symbols the dashboard uses, so signing in feels
+          like arriving at the app rather than at a separate screen. */}
+      <FloatingGeometry />
+
+      {/* A soft emerald wash. This exists to give the card something to be
+          translucent *against* — a semi-transparent panel over a flat colour
+          looks identical to an opaque one. */}
+      <div
+        aria-hidden="true"
+        className="pointer-events-none absolute inset-0 z-0 bg-[radial-gradient(ellipse_at_50%_0%,oklch(0.72_0.19_155/0.13),transparent_62%)]"
+      />
+
+      <Card
+        className={[
+          // Translucency, tuned to read as glass and not as a filtered photocopy:
+          // 62% card over the wash, with a real backdrop blur so the symbols
+          // behind soften instead of showing through as literal shapes.
+          'relative z-10 w-full max-w-md',
+          'bg-card/62 backdrop-blur-xl backdrop-saturate-150',
+          'border-border/60 shadow-2xl shadow-black/40',
+        ].join(' ')}
+      >
         <CardHeader className="text-center">
           <div className="flex items-center justify-center mb-4">
             <svg
@@ -154,7 +176,7 @@ export default function LoginPage() {
             </Button>
           </form>
         </CardContent>
-        <CardFooter className="justify-center border-t border-border/30 pt-3">
+        <CardFooter className="justify-center border-t border-border/25 pt-3">
           <p className="text-[11px] text-muted-foreground font-mono text-center">
             Na&apos;jiki Finance v0.2.0 • Unified Gateway
           </p>
