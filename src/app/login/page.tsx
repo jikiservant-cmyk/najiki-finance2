@@ -87,10 +87,12 @@ export default function LoginPage() {
           // it softens what is behind the card rather than hiding it.
           'relative z-10 w-full max-w-md',
           'bg-card/34 backdrop-blur-md backdrop-saturate-150',
-          // A hairline of light along the top edge — the thing that separates
-          // frosted glass from a rectangle with reduced opacity.
-          'border-white/14 ring-1 ring-inset ring-white/6',
-          'shadow-2xl shadow-black/50',
+          // No outline. `border-0` cancels the border Card applies in its own
+          // base classes, and dropping the inset ring removes the hairline that
+          // was tracing the edge. The depth now comes only from the shadow, so
+          // the panel reads as a lit surface floating over the wash rather than
+          // a box drawn on top of it.
+          'border-0 ring-0 shadow-2xl shadow-black/50',
         ].join(' ')}
       >
         <CardHeader className="text-center">
@@ -164,7 +166,7 @@ export default function LoginPage() {
             </Button>
           </form>
         </CardContent>
-        <CardFooter className="justify-center border-t border-border/25 pt-3">
+        <CardFooter className="justify-center border-0 pt-1">
           <p className="text-[11px] text-muted-foreground font-mono text-center">
             Na&apos;jiki Finance v0.2.0 • Unified Gateway
           </p>
