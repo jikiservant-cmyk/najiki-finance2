@@ -32,7 +32,7 @@ CREATE TABLE IF NOT EXISTS public.payout_rejections (
     reason            TEXT         NOT NULL,
     detail            TEXT         NOT NULL,
     amount            DECIMAL(14,2),
-    currency          VARCHAR,
+    currency          TEXT,
     phone_number      TEXT,
     idempotency_key   TEXT,
     credential_source TEXT,
