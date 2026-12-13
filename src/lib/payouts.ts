@@ -345,7 +345,13 @@ export async function reversePayoutDebit(input: {
 export async function markPayoutInFlight(input: { payoutIntentId: string }): Promise<boolean> {
   const claimed = await db.payoutIntent.updateMany({
     where: { id: input.payoutIntentId, status: 'pending' },
-    data: { status: 'processing' },
+    // `ambiguous` is set HERE, not only after the provider answers. From the
+    // moment the request goes out the outcome genuinely is unknown, and if the
+    // process dies inside `sendPayout` no code ever gets the chance to say so.
+    // Declaring it now means an abandoned claim is found by the machinery that
+    // already exists: the `stuck-ambiguous` critical alert, the dashboard's
+    // ambiguous count, and the idempotency guard that refuses a re-send.
+    data: { status: 'processing', ambiguous: true },
   })
   return claimed.count > 0
 }
@@ -421,7 +427,7 @@ export async function processPayout(data: {
     throw new Error(`Provider ${providerCode} cannot send money — no payout adapter.`)
   }
 
-  // Everything above only reads. From this line on money may move, so the row
+  // Everything above only reads. From this call on money may move, so the row
   // must stop claiming "nothing was ever sent" — see `markPayoutInFlight`.
   await markPayoutInFlight({ payoutIntentId })
 
