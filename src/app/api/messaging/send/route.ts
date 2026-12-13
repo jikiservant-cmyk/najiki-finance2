@@ -2,6 +2,7 @@ import { NextResponse } from 'next/server'
 import { after } from 'next/server'
 import { smsStore, SMS_COST_PLACEHOLDER, SmsDailyLimitError, SmsIdempotencyConflictError } from '@/lib/sms-store'
 import { checkPayoutPhone } from '@/lib/payout-security'
+import { normalizeToE164 } from '@/lib/phone'
 import { smsQueue } from '@/lib/sms-queue'
 import { checkRateLimit, clientIdentifier, tenantScopedKey } from '@/lib/rate-limit'
 import { findApplicationByApiKey } from '@/lib/application-auth'
@@ -221,7 +222,19 @@ export async function POST(request: Request) {
     // so the sane retry is the same request again. Without this, every retry
     // is a second SMS and a second charge.
     const { sms: smsRequest, created } = await smsStore.createOrGet({
-      recipient: to,
+      // The NORMALISED destination, not the caller's spelling of it.
+      //
+      // `destination.normalized` is what the message is actually dialled on, so
+      // it is what the row should record. Storing `to` instead meant the stored
+      // value disagreed with the number that was used, and it broke the retry
+      // guarantee: the idempotency check compares the recipient it finds on the
+      // stored row with the `recipient` passed here, so the SAME number written
+      // as 0772123456 and then as +256772123456 was treated as a different
+      // message and refused with 409 "already used for a different SMS" — a
+      // hard error for a partner doing exactly what the API tells it to do
+      // after a timeout. Verified: +256… and 256… were both refused, while an
+      // identical retry was correctly deduplicated.
+      recipient: normalizeToE164(destination.normalized),
       message,
       applicationCode: appCode,
       tenantId: attributedTenantId,
