@@ -78,8 +78,12 @@ function toSms(row: unknown): SmsRequest {
 
 export class SmsDailyLimitError extends Error {
   readonly retryAfter: number
-  constructor(retryAfter: number) {
-    super('Daily SMS limit reached for this application')
+  constructor(retryAfter: number, scope: 'application' | 'tenant' = 'application') {
+    super(
+      scope === 'tenant'
+        ? 'Daily SMS limit reached for this tenant'
+        : 'Daily SMS limit reached for this application'
+    )
     this.name = 'SmsDailyLimitError'
     this.retryAfter = retryAfter
   }
@@ -193,11 +197,30 @@ export const smsStore = {
           return { sms: toSms(existing), created: false }
         }
       }
+      // ── Counted per TENANT when there is one ────────────────────────────────
+      //
+      // This ceiling used to count every message the application sent. Once a
+      // single application hosts several SACCOs and each holds its own key,
+      // that makes the ceiling a weapon between them: the busiest tenant spends
+      // it, and its sibling — which has sent nothing at all — is refused with
+      // 429 for the rest of the day. Demonstrated directly: kun had 0 messages
+      // that day and was rejected because lun had used all 10.
+      //
+      // A tenant-attributed message is therefore charged to its own tenant's
+      // day. An unattributed (application-level) send keeps the application
+      // namespace, exactly as an unattributed row keeps its own idempotency
+      // namespace, so legacy behaviour is unchanged for single-tenant apps.
+      const quotaScope = params.tenantId
+        ? { applicationId: params.applicationId, tenantId: params.tenantId }
+        : { applicationId: params.applicationId, tenantId: null }
       const sentToday = await tx.smsMessage.count({
-        where: { applicationId: params.applicationId, createdAt: { gte: dayStart, lt: dayEnd } },
+        where: { ...quotaScope, createdAt: { gte: dayStart, lt: dayEnd } },
       })
       if (sentToday >= params.dailyLimit) {
-        throw new SmsDailyLimitError(Math.max(1, Math.ceil((dayEnd.getTime() - now.getTime()) / 1000)))
+        throw new SmsDailyLimitError(
+          Math.max(1, Math.ceil((dayEnd.getTime() - now.getTime()) / 1000)),
+          params.tenantId ? 'tenant' : 'application'
+        )
       }
       const sms = await tx.smsMessage.create({
         data: { ...newSmsData({ ...params, idempotencyKey: key }), createdAt: now },
