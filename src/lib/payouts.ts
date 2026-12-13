@@ -41,6 +41,7 @@ import { toMinorUnits, minorUnitsToDecimalString, fromMinorUnits } from './money
 import { fallbackSigningSecretsFromRow, webhookSecretFromRow } from './application-auth'
 import { safeJsonObject, safeJsonStringify } from './json'
 import { buildNotificationHeaders } from './notification-signature'
+import { resolveOutboundSigningSecrets } from './outbound-signing'
 import { safeFetch, validateSafeUrl } from './safe-fetch'
 import { computeNextRetryAt, isExhausted, isPermanentHttpFailure } from './backoff'
 import {
@@ -768,7 +769,12 @@ export async function deliverQueuedPayoutNotification(row: {
   url: string
   payload: string
   applicationId: string
-}, opts: { fallbackSecret?: string | null; fallbackSecrets?: string[] } = {}): Promise<{
+}, opts: {
+  fallbackSecret?: string | null
+  fallbackSecrets?: string[]
+  /** The payout's tenant, so its own signing secret is used when it has one. */
+  tenant?: { id?: string; code?: string; webhookSecretEncrypted?: string | null } | null
+} = {}): Promise<{
   success: boolean
   error?: string
   statusCode?: number
@@ -794,8 +800,26 @@ export async function deliverQueuedPayoutNotification(row: {
     return { success: false, error: `Unsafe webhook URL: ${urlErr?.message}`, statusCode: 0 }
   }
 
-  const primarySecret = application ? webhookSecretFromRow(application) : null
-  const extraFallbacks = [...(opts.fallbackSecrets ?? []), ...fallbackSigningSecretsFromRow(application)]
+  // Tenant-scoped signing first. `opts.tenant` is the payout's tenant when the
+  // caller already holds it; a tenant with its own secret signs with that key
+  // and nothing else, so the application-wide secret cannot verify it. Falls
+  // back (loudly, via the returned warnings) to the application secret for the
+  // tenants that have not been given one yet.
+  const signing = resolveOutboundSigningSecrets({
+    tenant: (opts as { tenant?: { id?: string; code?: string; webhookSecretEncrypted?: string | null } | null }).tenant ?? null,
+    application: application ?? null,
+  })
+  for (const warning of signing.warnings) console.warn(warning)
+
+  const primarySecret = signing.primary
+  const extraFallbacks =
+    signing.source === 'tenant'
+      ? [...(opts.fallbackSecrets ?? [])]
+      : [
+          ...(opts.fallbackSecrets ?? []),
+          ...signing.fallbacks,
+          ...fallbackSigningSecretsFromRow(application),
+        ]
 
   const sendOnce = async (secret: string | null | undefined) => {
     // Same rule as the collection path in `payments.ts`: a null secret makes
@@ -940,7 +964,6 @@ async function enqueuePayoutNotificationUnsafe(data: {
     },
   })
 
-  const primarySecret = webhookSecretFromRow(payout.application)
   const fallbackSecret = payout.application.apiKey ?? null
   const fallbackSecrets = fallbackSigningSecretsFromRow(payout.application)
 
@@ -952,7 +975,10 @@ async function enqueuePayoutNotificationUnsafe(data: {
         payload: payloadString,
         applicationId: payout.applicationId,
       },
-      { fallbackSecret, fallbackSecrets }
+      // The payout's tenant travels with the delivery so its own signing
+      // secret is the one that signs. This is the call site that knows it;
+      // the cron retry path re-resolves from the notification row.
+      { fallbackSecret, fallbackSecrets, tenant: payout.tenant ?? null }
     )
 
     if (outcome.success) {

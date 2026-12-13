@@ -4,6 +4,7 @@ import { resolveTenantOrPlatformCredentials } from './tenant-credentials'
 import { isPlatformFeeType, resolvePartnerWebhookUrl, appRequiresTenantCredentials } from './constants'
 import { toMinorUnits } from './money'
 import { fallbackSigningSecretsFromRow, webhookSecretFromRow } from './application-auth'
+import { resolveOutboundSigningSecrets } from './outbound-signing'
 import { safeJsonObject } from './json'
 
 export async function processPayment(data: {
@@ -631,7 +632,12 @@ export async function deliverQueuedNotification(
     payload: string
     applicationId: string
   },
-  opts: { fallbackSecret?: string | null; fallbackSecrets?: string[] } = {}
+  opts: {
+    fallbackSecret?: string | null
+    fallbackSecrets?: string[]
+    /** The collection's tenant, so its own signing secret is used when it has one. */
+    tenant?: { id?: string; code?: string; webhookSecretEncrypted?: string | null } | null
+  } = {}
 ): Promise<{ success: boolean; error?: string; statusCode?: number; responseBody?: string }> {
   const application = await db.application.findUnique({
     where: { id: row.applicationId },
@@ -653,11 +659,24 @@ export async function deliverQueuedNotification(
     return { success: false, error: `Unsafe webhook URL: ${urlErr?.message}`, statusCode: 0 }
   }
 
-  const primarySecret = application ? webhookSecretFromRow(application) : null
-  const extraFallbacks = [
-    ...(opts.fallbackSecrets ?? []),
-    ...fallbackSigningSecretsFromRow(application),
-  ]
+  // Tenant-scoped signing: the collection's tenant signs with its own secret
+  // when it has one, so the application-wide key cannot verify it. A tenant
+  // without one keeps signing with the application secret and says so.
+  const signing = resolveOutboundSigningSecrets({
+    tenant: opts.tenant ?? null,
+    application: application ?? null,
+  })
+  for (const warning of signing.warnings) console.warn(warning)
+
+  const primarySecret = signing.primary
+  const extraFallbacks =
+    signing.source === 'tenant'
+      ? [...(opts.fallbackSecrets ?? [])]
+      : [
+          ...(opts.fallbackSecrets ?? []),
+          ...signing.fallbacks,
+          ...fallbackSigningSecretsFromRow(application),
+        ]
 
   try {
     const res = await postSignedPartnerWebhook({

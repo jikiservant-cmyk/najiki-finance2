@@ -167,12 +167,17 @@ async function handleRetry(request: Request) {
         break
       }
 
-      const outcome = await deliverQueuedNotification({
-        id: row.id,
-        url: row.url,
-        payload: row.payload,
-        applicationId: row.applicationId,
-      })
+      const outcome = await deliverQueuedNotification(
+        {
+          id: row.id,
+          url: row.url,
+          payload: row.payload,
+          applicationId: row.applicationId,
+        },
+        // Re-sign with the tenant's own key when it has one, so a retry cannot
+        // silently downgrade to the shared application secret.
+        { tenant: (row as any).paymentIntent?.tenant ?? null }
+      )
 
       if (outcome.success) {
         await recordNotificationDelivered(

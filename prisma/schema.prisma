@@ -166,6 +166,16 @@ model Tenant {
   /// Last four characters of the tenant's key, for the dashboard. Not secret.
   apiKeyHint            String?                @map("api_key_hint")
 
+  /// AES-256-GCM ciphertext of this tenant's OUTBOUND webhook signing secret.
+  /// Separate from `Application.webhookSecretEncrypted`, which is shared by
+  /// every tenant in the application: 24 tenants under `school`, 11 under
+  /// `church`. A shared signing key means the secret given to one tenant's
+  /// deployment also signs notifications another tenant's deployment verifies.
+  /// NULL means "sign with the application secret" — today's behaviour — so the
+  /// column can be populated tenant by tenant. See
+  /// `src/lib/outbound-signing.ts` for the resolution order.
+  webhookSecretEncrypted String?              @map("webhook_secret_encrypted")
+
   apiKeyRotatedAt       DateTime?              @map("api_key_rotated_at")
 
   paymentIntents        PaymentIntent[]
