@@ -16,11 +16,12 @@
 -- ON DELETE SET NULL rather than CASCADE: deleting a tenant must not delete
 -- the messaging history that proves what was sent.
 
-ALTER TABLE "sms_messages" ADD COLUMN "tenant_id" TEXT;
+ALTER TABLE public."sms_messages" ADD COLUMN "tenant_id" TEXT;
 
-ALTER TABLE "sms_messages"
+ALTER TABLE public."sms_messages"
   ADD CONSTRAINT "sms_messages_tenant_id_fkey"
   FOREIGN KEY ("tenant_id") REFERENCES "tenants"("id")
   ON DELETE SET NULL ON UPDATE CASCADE;
 
-CREATE INDEX "sms_messages_tenant_id_created_at_idx" ON "sms_messages" ("tenant_id", "created_at");
+CREATE INDEX "sms_messages_tenant_id_created_at_idx"
+  ON public."sms_messages" ("tenant_id", "created_at");

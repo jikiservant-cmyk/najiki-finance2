@@ -27,10 +27,10 @@
 -- authenticating via their application key, so the migration has no cutover
 -- cliff.
 
-ALTER TABLE "tenants" ADD COLUMN "api_key_hash" TEXT;
-ALTER TABLE "tenants" ADD COLUMN "api_key_hint" TEXT;
-ALTER TABLE "tenants" ADD COLUMN "api_key_rotated_at" TIMESTAMP(3);
+ALTER TABLE public."tenants" ADD COLUMN "api_key_hash" TEXT;
+ALTER TABLE public."tenants" ADD COLUMN "api_key_hint" TEXT;
+ALTER TABLE public."tenants" ADD COLUMN "api_key_rotated_at" TIMESTAMP(3);
 
 -- A key hash is globally unique: the same key must never authenticate two
 -- different tenants, or a single credential would span organisations.
-CREATE UNIQUE INDEX "tenants_api_key_hash_key" ON "tenants" ("api_key_hash");
+CREATE UNIQUE INDEX "tenants_api_key_hash_key" ON public."tenants" ("api_key_hash");

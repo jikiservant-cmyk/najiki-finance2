@@ -39,15 +39,15 @@
 -- `DROP INDEX IF EXISTS` makes this idempotent either way.
 
 -- ── payment_intents ─────────────────────────────────────────────────────────
-DROP INDEX IF EXISTS "payment_intents_idempotency_key_key";
-DROP INDEX IF EXISTS "payment_intents_application_id_idempotency_key_key";
+DROP INDEX IF EXISTS public."payment_intents_idempotency_key_key";
+DROP INDEX IF EXISTS public."payment_intents_application_id_idempotency_key_key";
 
 CREATE UNIQUE INDEX "payment_intents_application_id_tenant_id_idempotency_key_key"
-  ON "payment_intents" ("application_id", "tenant_id", "idempotency_key");
+  ON public."payment_intents" ("application_id", "tenant_id", "idempotency_key");
 
 -- ── payout_intents ──────────────────────────────────────────────────────────
-DROP INDEX IF EXISTS "payout_intents_application_id_idempotency_key_key";
-DROP INDEX IF EXISTS "payout_intents_idempotency_key_key";
+DROP INDEX IF EXISTS public."payout_intents_application_id_idempotency_key_key";
+DROP INDEX IF EXISTS public."payout_intents_idempotency_key_key";
 
 CREATE UNIQUE INDEX "payout_intents_application_id_tenant_id_idempotency_key_key"
-  ON "payout_intents" ("application_id", "tenant_id", "idempotency_key");
+  ON public."payout_intents" ("application_id", "tenant_id", "idempotency_key");

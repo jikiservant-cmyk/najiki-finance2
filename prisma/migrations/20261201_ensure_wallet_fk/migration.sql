@@ -68,24 +68,34 @@
 -- this edit while the fix was being written, which is why it is a new migration
 -- named to sort earlier instead.
 
+-- EVERY identifier below is schema-qualified, on purpose.
+--
+-- This database is multi-tenant: `public` sits beside `hospital`, `sacco`,
+-- `church`, `sacco_v3`, `school`, `business` and `kunity`, and several of them
+-- carry a `ledger_entries` of their own. An unqualified
+-- `to_regclass(''ledger_entries'')` resolves through `search_path`, so it can
+-- match a SIBLING schema's table — and the `ALTER TABLE` that follows would then
+-- drop a constraint inside that schema. `20261201_payouts` only ever touched
+-- `public`, so nothing outside `public` may be touched here either.
 DO $$
 DECLARE
   payouts_already_applied BOOLEAN := FALSE;
 BEGIN
   -- Absent on a shadow-database replay and on a genuinely empty schema, both of
   -- which must be treated as "`20261201_payouts` is still pending".
-  IF to_regclass('_prisma_migrations') IS NOT NULL THEN
+  IF to_regclass('public."_prisma_migrations"') IS NOT NULL THEN
     SELECT EXISTS (
       SELECT 1
-        FROM "_prisma_migrations"
+        FROM public."_prisma_migrations"
        WHERE migration_name = '20261201_payouts'
          AND finished_at IS NOT NULL
          AND rolled_back_at IS NULL
     ) INTO payouts_already_applied;
   END IF;
 
-  IF NOT payouts_already_applied AND to_regclass('ledger_entries') IS NOT NULL THEN
-    ALTER TABLE "ledger_entries"
+  IF NOT payouts_already_applied
+     AND to_regclass('public."ledger_entries"') IS NOT NULL THEN
+    ALTER TABLE public."ledger_entries"
       DROP CONSTRAINT IF EXISTS "ledger_entries_wallet_id_fkey";
   END IF;
 END $$;

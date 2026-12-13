@@ -28,7 +28,7 @@
 -- needs the plaintext back, and an API key stored only as a SHA-256 hash is
 -- already handled separately (`api_key_hash`).
 
-ALTER TABLE "tenants" ADD COLUMN "webhook_secret_encrypted" TEXT;
+ALTER TABLE public."tenants" ADD COLUMN "webhook_secret_encrypted" TEXT;
 
-COMMENT ON COLUMN "tenants"."webhook_secret_encrypted" IS
+COMMENT ON COLUMN public."tenants"."webhook_secret_encrypted" IS
   'AES-256-GCM ciphertext of this tenant''s outbound webhook signing secret. NULL = sign with the application secret.';

@@ -28,7 +28,7 @@
 --
 -- Requires `sms_messages.tenant_id` (migration 20261208_sms_tenant_scope).
 
-DROP INDEX IF EXISTS "sms_messages_application_id_idempotency_key_key";
+DROP INDEX IF EXISTS public."sms_messages_application_id_idempotency_key_key";
 
 CREATE UNIQUE INDEX "sms_messages_application_id_tenant_id_idempotency_key_key"
-  ON "sms_messages" ("application_id", "tenant_id", "idempotency_key");
+  ON public."sms_messages" ("application_id", "tenant_id", "idempotency_key");
