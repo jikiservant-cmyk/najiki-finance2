@@ -98,6 +98,15 @@ export async function GET(
     const requestTenantCode = searchParams.get('tenantCode')
     const parsedIntentMetadata = safeJsonObject(paymentIntent.metadata)
 
+    // A per-tenant key is authority over one tenant's money. The legacy gate
+    // below accepts any tenant code the caller names, including the victim's
+    // own — so a tenant key is checked against its resolved tenant first, and
+    // fails closed before that path is reachable.
+    const tenantKey = auth?.tenant ?? null
+    if (tenantKey && paymentIntent.tenantId !== tenantKey.id) {
+      return NextResponse.json({ error: 'Payment not found' }, { status: 404 })
+    }
+
     if (paymentIntent.tenant) {
       let authorized = isAuthorizedTenantPoll({
         intentTenant: paymentIntent.tenant,

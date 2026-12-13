@@ -97,6 +97,13 @@ export async function GET(
       return NextResponse.json({ error: 'Payout not found' }, { status: 404 })
     }
 
+    // A per-tenant key is authority over one tenant's money. Reading a sibling
+    // tenant's payout would disclose its amounts and destination numbers, so it
+    // gets the same 404 — a distinct error would confirm the reference exists.
+    if (auth.tenant && payout.tenantId !== auth.tenant.id) {
+      return NextResponse.json({ error: 'Payout not found' }, { status: 404 })
+    }
+
     let current = payout
 
     if (!isTerminalPayoutStatus(payout.status) && payout.provider?.code) {

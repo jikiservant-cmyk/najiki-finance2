@@ -240,6 +240,40 @@ export async function handleCreatePaymentIntent(request: Request) {
     ])
 
     let tenant = tenantLookup.resolved?.tenant ?? null
+
+    // ── A tenant key collects only for its own tenant ────────────────────────
+    //
+    // A deposit credits a wallet, so honouring a `tenantCode` outside the key's
+    // scope would let kun-sac inflate lun-sac's balance (or its own under a
+    // sibling's name, corrupting the ledger's attribution). Refused before the
+    // intent is created, which is before any money moves.
+    const tenantKeyScope = auth?.tenant ?? null
+    if (tenantKeyScope) {
+      if (tenant && tenant.id !== tenantKeyScope.id) {
+        console.error(
+          `[payments] REFUSED cross-tenant deposit keyScope=tenant ` +
+            `keyTenant="${tenantKeyScope.code}" requestedTenant="${tenant.code}" app="${application.code}"`
+        )
+        return NextResponse.json(
+          {
+            error:
+              `This API key belongs to tenant "${tenantKeyScope.code}" and cannot ` +
+              `collect for "${tenant.code}".`,
+            code: 'TENANT_KEY_SCOPE_MISMATCH',
+            keyTenant: tenantKeyScope.code,
+            requestedTenant: tenant.code,
+          },
+          { status: 409 }
+        )
+      }
+      // No tenant resolved at all: fall back to the key's own tenant rather
+      // than leaving the deposit unattributed.
+      if (!tenant) {
+        tenant =
+          tenantLookup.tenants.find((t) => t.id === tenantKeyScope.id) ?? null
+      }
+    }
+
     if (tenant && tenantLookup.resolved && tenantLookup.resolved.matchedBy !== 'exact-code') {
       console.warn(
         `[payments] Resolved tenant "${tenant.code}" (matchedBy=${tenantLookup.resolved.matchedBy}) for requested tenantCode="${validatedBody.tenantCode ?? ''}"`

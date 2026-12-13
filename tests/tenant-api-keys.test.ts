@@ -381,3 +381,193 @@ test('rotateTenantKey refuses a tenantId belonging to another application', asyn
   )
   assert.equal(res.status, 404, 'a tenant must not be rotated through the wrong application')
 })
+
+/* ── the read surfaces and the deposit path ───────────────────────────────── */
+
+const KUN_TENANT_AUTH = (key: string) =>
+  key === KUN_KEY
+    ? {
+        application: APPLICATION,
+        usedLegacyPlaintextKey: false,
+        tenant: { id: 'tenant_kun', code: 'kun-sac' },
+        keyScope: 'tenant',
+      }
+    : { application: APPLICATION, usedLegacyPlaintextKey: false, tenant: null, keyScope: 'application' }
+
+function seededPayment() {
+  return {
+    id: 'pi_lun',
+    applicationId: 'app_sacco',
+    tenantId: 'tenant_lun',
+    reference: 'SACCO-IN-LUN-1',
+    status: 'success',
+    amount: 5000,
+    currency: 'UGX',
+    phoneNumber: '256700000001',
+    metadata: null,
+    createdAt: new Date(),
+    updatedAt: new Date(),
+    completedAt: new Date(),
+    providerPaymentId: 'PP_1',
+    providerId: 'prov_livepay',
+    externalEntityId: 'member_lun',
+    idempotencyKey: 'pi_lun_key',
+    failureReason: null,
+    tenant: { id: 'tenant_lun', code: 'lun-sac', name: 'Lumn SACCO' },
+    provider: { code: 'livepay', name: 'LivePay' },
+    application: { id: 'app_sacco', code: 'sacco', name: 'SACCO Platform' },
+  }
+}
+
+function seededPayout() {
+  return {
+    id: 'po_lun',
+    applicationId: 'app_sacco',
+    tenantId: 'tenant_lun',
+    reference: 'SACCO-OUT-LUN-1',
+    status: 'success',
+    amount: 1000,
+    currency: 'UGX',
+    phoneNumber: '256700000002',
+    metadata: null,
+    externalEntityId: 'member_lun',
+    providerPayoutId: 'LP_9',
+    providerId: 'prov_livepay',
+    createdAt: new Date(),
+    updatedAt: new Date(),
+    completedAt: new Date(),
+    lastPolledAt: new Date(),
+    failureReason: null,
+    ambiguous: false,
+    tenant: { id: 'tenant_lun', code: 'lun-sac', name: 'Lumn SACCO' },
+    provider: { code: 'livepay', name: 'LivePay' },
+    application: { id: 'app_sacco', code: 'sacco', name: 'SACCO Platform' },
+  }
+}
+
+test('GET /api/payouts/[reference] — a tenant key cannot read another tenant\'s payout', async () => {
+  const db = createFakeDb({ application: [APPLICATION], tenant: TENANTS.map(tenantColumns) })
+  const route = loadTsModule<any>('src/app/api/payouts/[reference]/route.ts', {
+    [srcPath('lib/db.ts')]: { db },
+    '@/lib/db': { db },
+    [srcPath('lib/application-auth.ts')]: { findApplicationByApiKey: KUN_TENANT_AUTH },
+    [srcPath('lib/payouts.ts')]: { reconcileSinglePayoutById: async () => true },
+    [srcPath('lib/rate-limit.ts')]: {
+      checkRateLimit: async () => ({ ok: true }),
+      clientIdentifier: () => '127.0.0.1',
+    },
+  })
+  db.rows.payoutIntent = [seededPayout()]
+
+  const res = await route.GET(
+    new Request('https://gateway.najiki.app/api/payouts/SACCO-OUT-LUN-1', {
+      headers: { Authorization: `Bearer ${KUN_KEY}` },
+    }),
+    { params: Promise.resolve({ reference: 'SACCO-OUT-LUN-1' }) }
+  )
+  assert.equal(res.status, 404, 'another tenant\'s payout must be indistinguishable from missing')
+})
+
+test('GET /api/payments/[reference] — a tenant key cannot read another tenant\'s payment', async () => {
+  const db = createFakeDb({ application: [APPLICATION], tenant: TENANTS.map(tenantColumns) })
+  const route = loadTsModule<any>('src/app/api/payments/[reference]/route.ts', {
+    [srcPath('lib/db.ts')]: { db },
+    '@/lib/db': { db },
+    [srcPath('lib/application-auth.ts')]: { findApplicationByApiKey: KUN_TENANT_AUTH },
+    [srcPath('lib/rate-limit.ts')]: {
+      checkRateLimit: async () => ({ ok: true }),
+      clientIdentifier: () => '127.0.0.1',
+    },
+  })
+  db.rows.paymentIntent = [seededPayment()]
+
+  // The real attack: name the victim's own tenant code, which the legacy
+  // `isAuthorizedTenantPoll` treats as proof of authority.
+  const res = await route.GET(
+    new Request(
+      'https://gateway.najiki.app/api/payments/SACCO-IN-LUN-1?tenantCode=lun-sac',
+      { headers: { Authorization: `Bearer ${KUN_KEY}` } }
+    ),
+    { params: Promise.resolve({ reference: 'SACCO-IN-LUN-1' }) }
+  )
+  assert.equal(res.status, 404, 'another tenant\'s payment must be indistinguishable from missing')
+})
+
+test('POST /api/payments — a tenant key cannot deposit into another tenant', async () => {
+  const db = createFakeDb({
+    application: [APPLICATION],
+    tenant: TENANTS.map(tenantColumns),
+    provider: [PROVIDER],
+    paymentIntent: [],
+    paymentType: [],
+    walletAccount: [walletRow('tenant_kun', 'wallet_kun'), walletRow('tenant_lun', 'wallet_lun')],
+    ledgerEntry: [],
+  })
+  const handler = loadTsModule<any>('src/lib/payment-intent-handler.ts', {
+    [srcPath('lib/db.ts')]: { db },
+    '@/lib/db': { db },
+    [srcPath('lib/application-auth.ts')]: { findApplicationByApiKey: KUN_TENANT_AUTH },
+    [srcPath('lib/rate-limit.ts')]: {
+      checkRateLimit: async () => ({ ok: true }),
+      clientIdentifier: () => '127.0.0.1',
+    },
+    [srcPath('lib/providers/index.ts')]: {
+      getPaymentProvider: () => ({
+        async initiatePayment() {
+          return { success: true, providerPaymentId: 'PP_X', status: 'processing' }
+        },
+      }),
+      getAvailableProviders: () => ['livepay'],
+      providerDisplayName: (code: string) => code,
+      isProviderImplemented: () => true,
+    },
+    [srcPath('lib/safe-fetch.ts')]: {
+      safeFetch: async () => new Response('{"ok":true}', { status: 200 }),
+      validateSafeUrl: async (url: string) => new URL(url),
+    },
+  })
+
+  const res = await handler.handleCreatePaymentIntent(
+    new Request('https://gateway.najiki.app/api/payments', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${KUN_KEY}` },
+      body: JSON.stringify({
+        applicationCode: 'sacco',
+        tenantCode: 'lun-sac',
+        paymentTypeCode: 'savings',
+        externalEntityId: 'member_kun',
+        amount: 5000,
+        currency: 'UGX',
+        phoneNumber: '256700000003',
+        idempotencyKey: 'cross-tenant-deposit-attempt-0001',
+      }),
+    })
+  )
+  const json = await res.json()
+  assert.equal(res.status, 409, `expected 409, got ${res.status} ${JSON.stringify(json)}`)
+  assert.equal(json.code, 'TENANT_KEY_SCOPE_MISMATCH')
+})
+
+test('GET /api/payouts (list) — a tenant key only ever sees its own rows', async () => {
+  const db = createFakeDb({ application: [APPLICATION], tenant: TENANTS.map(tenantColumns) })
+  const handler = loadTsModule<any>('src/lib/payout-handler.ts', {
+    [CORSMODULE]: { paymentCorsHeaders: () => new Response(null, { status: 204 }) },
+    [srcPath('lib/db.ts')]: { db },
+    '@/lib/db': { db },
+    [srcPath('lib/application-auth.ts')]: { findApplicationByApiKey: KUN_TENANT_AUTH },
+  })
+  db.rows.payoutIntent = [
+    { ...seededPayout(), id: 'po_kun', tenantId: 'tenant_kun', reference: 'SACCO-OUT-KUN-1' },
+    { ...seededPayout(), id: 'po_lun2', tenantId: 'tenant_lun', reference: 'SACCO-OUT-LUN-2' },
+  ]
+
+  const res = await handler.handleListPayouts(
+    new Request('https://gateway.najiki.app/api/payouts', {
+      headers: { Authorization: `Bearer ${KUN_KEY}` },
+    })
+  )
+  const json = await res.json()
+  const refs = (json.payouts ?? []).map((p: any) => p.reference)
+  assert.ok(!refs.includes('SACCO-OUT-LUN-2'), `must not leak another tenant's row: ${JSON.stringify(refs)}`)
+  assert.ok(refs.includes('SACCO-OUT-KUN-1'), `must still return its own row: ${JSON.stringify(refs)}`)
+})

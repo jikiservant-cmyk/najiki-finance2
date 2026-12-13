@@ -718,9 +718,29 @@ export async function handleListPayouts(request: Request) {
     const tenantCode = url.searchParams.get('tenantCode')
     const limit = Math.min(Math.max(Number(url.searchParams.get('limit') || 50), 1), 200)
 
+    // A per-tenant key sees its own rows and nothing else. The filter is forced
+    // rather than defaulted: without it, omitting `tenantCode` would list the
+    // whole application — every sibling tenant's amounts and destinations.
+    // A caller that names a different tenant gets an empty list here and is
+    // handled explicitly below, so the response says why rather than looking
+    // like the tenant has no payouts.
+    const tenantScope = auth.tenant ?? null
+    if (tenantScope && tenantCode && tenantCode !== tenantScope.code) {
+      return NextResponse.json(
+        {
+          error:
+            `This API key belongs to tenant "${tenantScope.code}" and cannot list ` +
+            `payouts for "${tenantCode}".`,
+          code: 'TENANT_KEY_SCOPE_MISMATCH',
+        },
+        { status: 409 }
+      )
+    }
+
     const rows = await db.payoutIntent.findMany({
       where: {
         applicationId: auth.application.id,
+        ...(tenantScope ? { tenantId: tenantScope.id } : {}),
         ...(status ? { status } : {}),
         ...(tenantCode ? { tenant: { code: tenantCode } } : {}),
       },

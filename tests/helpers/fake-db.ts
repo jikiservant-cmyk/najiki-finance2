@@ -45,6 +45,8 @@ const TABLE_NAMES = [
   'adminUser',
   'tenantProviderConfig',
   'smsMessage',
+  // Referenced by the deposit handler when a request names a `paymentTypeCode`.
+  'paymentType',
   // Disbursements. Same semantics as the collection tables — the payout tests
   // drive the real `payouts.ts` through this stand-in.
   'payoutIntent',
