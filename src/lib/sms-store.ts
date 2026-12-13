@@ -16,6 +16,22 @@
 import { randomBytes } from 'crypto'
 import { db } from './db'
 
+/**
+ * The literals retention writes over forgotten SMS fields.
+ *
+ * Defined here rather than imported from `retention-store` deliberately: that
+ * module pulls in the whole retention stack (db, redaction, notification
+ * signing), and `sms-store` is loaded bare by several tests and by the send
+ * route. Importing it turned a one-line comparison into a module graph the
+ * test harness could not resolve.
+ *
+ * They must not drift. The retention tests assert these values against the ones
+ * `retention-store.ts` actually writes, so a change there fails loudly instead
+ * of quietly re-breaking the retry path.
+ */
+const REDACTED_RECIPIENT = 'REDACTED'
+const REDACTED_SMS_BODY = '[REDACTED]'
+
 export type SmsStatus = 'queued' | 'pending' | 'unknown' | 'delivered' | 'failed'
 
 export interface SmsRequest {
@@ -148,8 +164,30 @@ export const smsStore = {
           },
         })
         if (existing) {
-          if (existing.recipient !== params.recipient || existing.message !== params.message ||
-              (existing.senderId ?? null) !== (params.senderId ?? null)) {
+          // Retention replaces `recipient` with `REDACTED` in place once the
+          // message is older than the retention window (retention-store.ts),
+          // while the idempotency key has no TTL of its own. Comparing the
+          // recipient unconditionally therefore refused a legitimate retry of
+          // a message whose recipient had been forgotten, with an error
+          // blaming the partner for reusing a key for "a different SMS".
+          //
+          // The recipient is only comparable while it is still known. The rest
+          // of the row still identifies the intent, so a genuinely different
+          // message under a used key is still refused.
+          //
+          // The body is purged the same way, and later: once a message is old
+          // enough, `message` becomes `[REDACTED]`. Both fields are therefore
+          // only comparable while they are still known. Without this second
+          // guard the first fix only moved the window — a retry inside the
+          // recipient-redaction horizon worked, and the same retry a month
+          // later failed again, for a different reason.
+          const recipientComparable = !existing.recipientRedactedAt && existing.recipient !== REDACTED_RECIPIENT
+          const bodyComparable = existing.message !== REDACTED_SMS_BODY
+          if (
+            (recipientComparable && existing.recipient !== params.recipient) ||
+            (bodyComparable && existing.message !== params.message) ||
+            (existing.senderId ?? null) !== (params.senderId ?? null)
+          ) {
             throw new SmsIdempotencyConflictError()
           }
           return { sms: toSms(existing), created: false }
