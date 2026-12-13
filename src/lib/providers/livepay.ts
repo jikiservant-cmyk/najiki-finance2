@@ -414,7 +414,11 @@ export class LivePayProvider implements PaymentProvider {
     const normalizedPhone = normalizePhone(rawPhone).replace(/[\s\-()]/g, '').replace(/^\+/, '')
     // For UGX, LivePay example uses 50000 (major units, zero-decimal). Ensure amount is integer.
     const normalizedAmount = params.currency?.toUpperCase() === 'UGX' ? Math.round(Number(params.amount)) : params.amount
-    // Enforce reference constraints per docs: max 30, no spaces
+    // Enforce reference constraints per docs: max 30, no spaces.
+    // NOT dead code: this is the external-API boundary, and `params.reference`
+    // is caller-supplied. Our own generators stay inside 30 (see
+    // generatePayoutReference), but a provider client is a public seam — the
+    // truncation has to hold here, not only at home.
     let safeReference = String(params.reference || '').trim().replace(/\s+/g, '-')
     if (safeReference.length > 30) safeReference = safeReference.slice(0, 30)
     const payload: Record<string, any> = {
@@ -548,6 +552,8 @@ export class LivePayProvider implements PaymentProvider {
     const normalizedAmount =
       currency === 'UGX' ? Math.round(Number(params.amount)) : Number(params.amount)
 
+    // External-API boundary: `params.reference` is caller-supplied, so the
+    // 30-character cap is enforced here rather than trusted from the caller.
     let safeReference = String(params.reference || '').trim().replace(/\s+/g, '-')
     if (safeReference.length > 30) safeReference = safeReference.slice(0, 30)
 
@@ -787,6 +793,9 @@ export class LivePayProvider implements PaymentProvider {
 
   async checkPaymentStatus(reference: string, currency: string = 'UGX', providerPaymentId?: string): Promise<PaymentStatusResponse> {
     try {
+      // External-API boundary: `reference` reaches this method from payment rows,
+      // cron jobs and callers, so normalise it here instead of assuming the
+      // stored form is well-formed.
       let safeReference = String(reference || '').trim().replace(/\s+/g, '-')
       if (safeReference.length > 30) safeReference = safeReference.slice(0, 30)
 

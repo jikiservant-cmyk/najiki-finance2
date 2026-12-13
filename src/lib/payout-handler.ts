@@ -58,8 +58,12 @@ import { paymentCorsHeaders } from '@/lib/payment-intent-handler'
 function generatePayoutReference(appCode: string): string {
   const time = Date.now().toString(16).slice(-8).toUpperCase()
   const rand = randomBytes(5).toString('hex').toUpperCase()
-  // LivePay caps a reference at 30 characters; keep the whole thing inside it.
-  return `${appCode.slice(0, 6).toUpperCase()}-OUT-${time}-${rand}`.slice(0, 30)
+  // LivePay caps a reference at 30 characters. The parts below add up to at most
+  // 30 — appCode is capped at 6, then "-OUT-" (5) + 8-hex time + "-" (1) + 10-hex
+  // random — so there is deliberately no trailing slice: a truncation here would
+  // silently clip the random suffix and collide references. If any part below
+  // grows, this sum must be re-checked, not patched with a slice.
+  return `${appCode.slice(0, 6).toUpperCase()}-OUT-${time}-${rand}`
 }
 
 /**
