@@ -429,7 +429,32 @@ export async function processPayout(data: {
 
   // Everything above only reads. From this call on money may move, so the row
   // must stop claiming "nothing was ever sent" — see `markPayoutInFlight`.
-  await markPayoutInFlight({ payoutIntentId })
+  //
+  // The claim is a GATE, not a flag. Between the read at the top of this
+  // function and here, something else may have settled the payout: a partner
+  // cancelled it (refund paid), a provider "failed" webhook landed (refund
+  // paid), or the poller confirmed it. Sending on a stale read in that case
+  // pays the member for a payout whose debit was already returned — the tenant
+  // then holds money it spent. `markPayoutInFlight` only matches a row that is
+  // still `pending`, so a `false` here means the row moved and the send must
+  // not happen. The caller's own state is the answer, not this attempt's.
+  const claimed = await markPayoutInFlight({ payoutIntentId })
+  if (!claimed) {
+    const settled = await db.payoutIntent.findUnique({
+      where: { id: payoutIntentId },
+      select: { status: true, failureReason: true, providerPayoutId: true, ambiguous: true },
+    })
+    console.warn(
+      `[payouts] NOT SENDING ${payout.reference}: its state changed while this attempt was ` +
+        `preparing (now "${settled?.status ?? 'missing'}") — refusing to hand a stale read to the provider`
+    )
+    return {
+      status: settled?.status ?? payout.status,
+      failureReason: settled?.failureReason ?? payout.failureReason ?? null,
+      providerPayoutId: settled?.providerPayoutId ?? payout.providerPayoutId ?? null,
+      ambiguous: settled?.ambiguous ?? payout.ambiguous ?? false,
+    }
+  }
 
   let response
   try {
