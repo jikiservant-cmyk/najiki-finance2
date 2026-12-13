@@ -83,7 +83,11 @@ jobs:
             --to-schema-datamodel prisma/schema.prisma \
             --script > migrate-diff.sql 2> migrate-diff.err || true
           echo "── prisma migrate diff (database -> schema.prisma) ──"
-          if [ -s migrate-diff.sql ]; then
+          # `--script` writes "-- This is an empty migration." when there is no
+          # difference. That is the passing case, not drift: strip comments and
+          # blank lines before deciding, or a matching database looks broken.
+          real=$(grep -vE '^\s*(--.*)?$' migrate-diff.sql || true)
+          if [ -n "$real" ]; then
             cat migrate-diff.sql
             # Also emit each line as an annotation: annotations are part of the
             # check run and stay readable when logs are not.
