@@ -85,6 +85,14 @@ jobs:
           echo "── prisma migrate diff (database -> schema.prisma) ──"
           if [ -s migrate-diff.sql ]; then
             cat migrate-diff.sql
+            # Also emit each line as an annotation: annotations are part of the
+            # check run and stay readable when logs are not.
+            n=0
+            while IFS= read -r line; do
+              n=$((n+1))
+              [ "$n" -gt 40 ] && break
+              printf '::error title=migration-drift::%s\n' "${line//\%/%25}"
+            done < migrate-diff.sql
             echo "The database built by the migration chain does not match schema.prisma."
             exit 1
           fi
