@@ -53,6 +53,39 @@ function decodeStoredConfig(stored: unknown): Record<string, unknown> | null {
 }
 
 /**
+ * Is this value plausibly a real LivePay credential, or obvious filler?
+ *
+ * `.env` files are full of `test-key`, `changeme`, `xxx` and `123456789`, and a
+ * row saved with those looks exactly like a configured tenant. That matters
+ * because this resolver decides whether a SACCO transacts on its own provider
+ * account or falls back to the platform's — so filler that passes for real
+ * credentials routes money to the wrong account without anything failing.
+ *
+ * The check is deliberately shape-based and conservative: a short or obviously
+ * non-credential value is refused, anything plausible is allowed through.
+ * Refusing a real credential here would be a worse failure than accepting a
+ * junk one, so the bar is "could this be a credential" rather than "is it a good
+ * one". Real LivePay keys are ~50 characters and account numbers are digits.
+ */
+const PLACEHOLDER_VALUES = new Set([
+  'test', 'testkey', 'test-key', 'test_key', 'testing', 'dummy', 'fake',
+  'placeholder', 'changeme', 'change-me', 'example', 'sample', 'todo', 'none',
+  'null', 'undefined', 'secret', 'password', 'xxx', 'aaaa', '1234',
+])
+
+export function looksLikePlaceholderCredential(value: string): boolean {
+  const raw = String(value ?? '').trim()
+  if (!raw) return true
+  const lower = raw.toLowerCase()
+  if (PLACEHOLDER_VALUES.has(lower)) return true
+  // `xxx`, `aaaa`, `0000`, `1111` — one character repeated.
+  if (/^(.)\1{2,}$/.test(raw)) return true
+  // Anything under 10 characters cannot be a LivePay key or an account number.
+  if (raw.length < 10) return true
+  return false
+}
+
+/**
  * Return a complete active tenant credential set for `(tenantId, providerId)`.
  *
  * - Never throws on corrupt or un-decryptable rows.
@@ -95,6 +128,17 @@ export async function loadTenantProviderCredentials(
         continue
       }
 
+      // A non-encrypted blob is read (a wholesale refusal would break every
+      // pre-encryption row at once) but never silently: it is cleartext
+      // credentials in a database column, and the operator is the only one who
+      // can migrate it.
+      const storedConfig = row.configJson as Record<string, unknown> | null | undefined
+      const isPlaintextConfig =
+        !!storedConfig &&
+        typeof storedConfig === 'object' &&
+        !Array.isArray(storedConfig) &&
+        typeof (storedConfig as Record<string, unknown>)._encrypted !== 'string'
+
       let raw: Record<string, unknown> | null = null
       try {
         raw = decodeStoredConfig(row.configJson)
@@ -113,6 +157,31 @@ export async function loadTenantProviderCredentials(
       const baseUrl = cleanBaseUrlValue(raw.baseUrl ?? raw.base_url)
 
       if (!apiKey || !accountNo) continue
+
+      if (isPlaintextConfig) {
+        if (
+          looksLikePlaceholderCredential(apiKey) ||
+          looksLikePlaceholderCredential(accountNo)
+        ) {
+          // Refused rather than used: this row would otherwise shadow the
+          // platform fallback and route the tenant's money through a
+          // credential that does not exist.
+          console.warn(
+            `[tenant-credentials] REFUSED placeholder-shaped credentials for ` +
+              `tenant=${tenantId} provider=${providerId} (config row ${row.id ?? 'unknown'}). ` +
+              `The row is stored unencrypted and its values are too short to be real ` +
+              `LivePay credentials. Re-enter them in Setup — saving encrypts the row ` +
+              `and clears this warning.`
+          )
+          continue
+        }
+        console.warn(
+          `[tenant-credentials] Using UNENCRYPTED credentials for ` +
+            `tenant=${tenantId} provider=${providerId} (config row ${row.id ?? 'unknown'}). ` +
+            `These are stored in cleartext. Re-save the provider configuration in ` +
+            `Setup to encrypt them; delete the row if this tenant is retired.`
+        )
+      }
 
       const platformApiKey = cleanApiKeyValue(process.env.LIVEPAY_API_KEY)
       const platformAccountNo = cleanCredentialValue(
