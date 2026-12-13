@@ -590,13 +590,22 @@ export async function settlePayoutFailure(input: {
       : { credited: false, walletId: null as string | null }
 
   if (updated.count > 0) {
+    // If this payout was `ambiguous`, the provider had already been called and
+    // may or may not have sent the money. The update above clears that flag, so
+    // without recording it here the fact that this refund was a GUESS is
+    // deleted by the very write that acts on the guess — leaving a row that
+    // reads as a certain failure. If the provider later confirms it paid, the
+    // late success finds nothing to warn anyone about.
+    const wasAmbiguous = payout.ambiguous === true
     await db.payoutTransaction.create({
       data: {
         payoutIntentId: payout.id,
-        status: 'failed',
+        status: wasAmbiguous ? 'disputed' : 'failed',
         rawProviderResponse: safeJsonStringify({ reason: input.reason, providerStatus: input.providerStatus }),
         note: reversal.credited
-          ? `PAYOUT_FAILED | debit reversed (${minorUnitsToDecimalString(amountMinor, payout.currency)} ${payout.currency} returned to wallet)`
+          ? wasAmbiguous
+            ? `PAYOUT_FAILED_AMBIGUOUS | refunded ${minorUnitsToDecimalString(amountMinor, payout.currency)} ${payout.currency} back to the wallet on an UNKNOWN provider outcome — the provider may also have paid. Reconcile before trusting this balance.`
+            : `PAYOUT_FAILED | debit reversed (${minorUnitsToDecimalString(amountMinor, payout.currency)} ${payout.currency} returned to wallet)`
           : 'PAYOUT_FAILED | no debit to reverse',
       },
     })

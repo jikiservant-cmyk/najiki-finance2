@@ -302,7 +302,7 @@ async function handleAlerts(request: Request) {
     try {
       const oneHourAgo = new Date(Date.now() - 60 * 60 * 1000)
 
-      const [stuckAmbiguous, unbackedCount] = await Promise.all([
+      const [stuckAmbiguous, unbackedCount, disputedCount] = await Promise.all([
         db.payoutIntent.count({
           where: {
             status: { in: ['pending', 'processing'] },
@@ -313,10 +313,19 @@ async function handleAlerts(request: Request) {
         db.payoutIntent.count({
           where: { metadata: { contains: '"fundingStatus":"unbacked"' } },
         }),
+        // Settlements the gateway could not resolve: a payout that failed and
+        // was refunded, or succeeded after being refunded, or whose outcome was
+        // unknown when the money went back. `settlePayoutSuccess` and
+        // `settlePayoutFailure` both write this status precisely so a human
+        // looks at them — before this counter, nothing did.
+        db.payoutTransaction.count({
+          where: { status: 'disputed' },
+        }),
       ])
 
       metrics.ambiguousPayouts = stuckAmbiguous
       metrics.unbackedPayouts = unbackedCount
+      metrics.disputedPayouts = disputedCount
 
       if (stuckAmbiguous > 0) {
         alerts.push({
@@ -328,6 +337,22 @@ async function handleAlerts(request: Request) {
             'payouts. Check the provider dashboard for the destination numbers and reconcile by ' +
             'reference, then let the sweep settle them.',
           value: stuckAmbiguous,
+          threshold: 0,
+        })
+      }
+
+      if (disputedCount > 0) {
+        alerts.push({
+          id: 'disputed-payouts',
+          severity: 'critical',
+          title: `${disputedCount} withdrawal(s) need manual reconciliation`,
+          detail:
+            'These payouts moved money in a way the ledger cannot settle on its own: the provider ' +
+            'reported a different final outcome than the one the gateway recorded, or the debit was ' +
+            'refunded while the outcome was still unknown. The tenant wallet may be overstated by ' +
+            'these amounts. Reconcile each one against the provider dashboard by reference before ' +
+            'trusting a withdrawal from this tenant.',
+          value: disputedCount,
           threshold: 0,
         })
       }
