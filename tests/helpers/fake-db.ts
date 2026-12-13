@@ -137,6 +137,51 @@ export interface FakeDb {
   reset: () => void
 }
 
+
+/**
+ * Resolve Prisma `include` the way the database would.
+ *
+ * `include` used to be accepted and ignored, on the premise that rows are
+ * seeded with their relations already attached. That premise is false for any
+ * row the code under test CREATES: a deposit handler inserts a `paymentIntent`
+ * with a `tenantId`, and `completePayment` then reads it with
+ * `include: { application: true, tenant: true, paymentType: true }`. Ignoring
+ * the include left those relations undefined and the credit never happened —
+ * so an end-to-end test of the money path could not be written at all, and the
+ * one that was written silently exercised a different branch.
+ *
+ * Relations are derived from the foreign keys, which is what Prisma does:
+ *   tenantId      → tenant
+ *   applicationId → application
+ *   paymentTypeId → paymentType
+ *   providerId    → provider
+ */
+function attachRelations(row: Row | null, args: { include?: Row; select?: Row } | undefined, rows: Record<string, Row[]>): Row | null {
+  if (!row) return row
+  const include = args?.include
+  const spec = include && typeof include === 'object' ? include : args?.select
+  if (!spec || typeof spec !== 'object') return row
+
+  const out = { ...row }
+  const FKS: Record<string, string> = {
+    tenant: 'tenantId',
+    application: 'applicationId',
+    paymentType: 'paymentTypeId',
+    provider: 'providerId',
+  }
+  for (const [relation, field] of Object.entries(FKS)) {
+    if (!(relation in (spec as Row)) || (spec as Row)[relation] === false) continue
+    if (out[relation] !== undefined) continue // already attached at seed time
+    const fk = out[field]
+    if (fk === null || fk === undefined) {
+      out[relation] = null
+      continue
+    }
+    out[relation] = rows[relation]?.find((r) => r.id === fk) ?? null
+  }
+  return out
+}
+
 export function createFakeDb(seed: FakeDbSeed = {}): FakeDb {
   const rows: Record<string, Row[]> = {}
   for (const table of TABLE_NAMES) rows[table] = []
@@ -148,18 +193,20 @@ export function createFakeDb(seed: FakeDbSeed = {}): FakeDb {
   const nextId = (prefix: string) => `${prefix}_${++counter}`
 
   const model = (table: string) => ({
-    async findUnique({ where, omit }: { where: Row; omit?: Row }) {
-      return project(clone(rows[table].find((row) => matchesWhere(row, where)) ?? null), { omit })
+    async findUnique({ where, omit, include, select }: { where: Row; omit?: Row; include?: Row; select?: Row }) {
+      const found = rows[table].find((row) => matchesWhere(row, where)) ?? null
+      return project(attachRelations(clone(found), { include, select }, rows), { omit })
     },
 
-    async findFirst(args: { where?: Row; orderBy?: any; omit?: Row } = {}) {
-      return project(clone(rows[table].find((row) => matchesWhere(row, args.where)) ?? null), args)
+    async findFirst(args: { where?: Row; orderBy?: any; omit?: Row; include?: Row; select?: Row } = {}) {
+      const found = rows[table].find((row) => matchesWhere(row, args.where)) ?? null
+      return project(attachRelations(clone(found), args, rows), args)
     },
 
-    async findMany(args: { where?: Row; take?: number; orderBy?: any; omit?: Row } = {}) {
+    async findMany(args: { where?: Row; take?: number; orderBy?: any; omit?: Row; include?: Row; select?: Row } = {}) {
       let result = rows[table].filter((row) => matchesWhere(row, args.where))
       if (typeof args.take === 'number') result = result.slice(0, args.take)
-      return clone(result).map((row) => project(row, args))
+      return clone(result).map((row) => project(attachRelations(row, args, rows), args))
     },
 
     async count(args: { where?: Row } = {}) {
