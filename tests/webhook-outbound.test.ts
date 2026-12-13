@@ -179,7 +179,11 @@ type GatewayHarness = {
  * link-local and placeholder targets are refused — those checks happen before
  * the rewrite could ever be reached.
  */
-function loadGateway(churchApp: ChurchApp, seed: Record<string, Row[]>): GatewayHarness {
+function loadGateway(
+  churchApp: ChurchApp,
+  seed: Record<string, Row[]>,
+  options: { realSecretResolution?: boolean } = {}
+): GatewayHarness {
   const db = createFakeDb(seed)
   const realSafeFetch = loadTsModule<{ validateSafeUrl: (url: string) => Promise<URL> }>(
     'src/lib/safe-fetch.ts',
@@ -197,10 +201,15 @@ function loadGateway(churchApp: ChurchApp, seed: Record<string, Row[]>): Gateway
     [srcPath('lib/tenant-credentials.ts')]: {
       resolveTenantOrPlatformCredentials: async () => null,
     },
-    [srcPath('lib/application-auth.ts')]: {
-      webhookSecretFromRow: (row: Row) => (row?.webhookSecret ?? CHURCH_WEBHOOK_SECRET),
-      fallbackSigningSecretsFromRow: (row: Row) => (row?.apiKey ? [row.apiKey] : []),
-    },
+    [srcPath('lib/application-auth.ts')]: options.realSecretResolution
+      ? // The real resolver: `webhookSecretEncrypted` first, then the API key.
+        // A test that stubs this cannot observe the "no secret at all" state,
+        // which is precisely the state that used to send unsigned.
+        (loadTsModule<any>(srcPath('lib/application-auth.ts'), {}) as any)
+      : {
+          webhookSecretFromRow: (row: Row) => (row?.webhookSecret ?? CHURCH_WEBHOOK_SECRET),
+          fallbackSigningSecretsFromRow: (row: Row) => (row?.apiKey ? [row.apiKey] : []),
+        },
     [srcPath('lib/safe-fetch.ts')]: {
       safeFetch: socketFetch,
       validateSafeUrl: realSafeFetch.validateSafeUrl,
@@ -572,3 +581,103 @@ test('webhook(hop 2): bracketed IPv6 literals are refused (previously accepted)'
   }
 })
 
+
+test('an application with NO usable signing secret must not POST an unsigned notification', async () => {
+  // WHY THIS EXISTS
+  // ---------------
+  // `buildNotificationHeaders` omits the signature headers when the secret is
+  // null — correct for "this module signs what it is given", fatal for a
+  // caller that never checked. `deliverQueuedNotification` and the payout
+  // delivery path passed whatever `webhookSecretFromRow` returned straight
+  // through, so an application with no secret (or one whose secret could not
+  // be decrypted with APP_ENCRYPTION_KEY) POSTed a *body with no signature at
+  // all* and interpreted the partner's 401 as a transient error worth retrying
+  // five times.
+  //
+  // The dashboard already calls this state undeliverable — describeApplicationWebhook
+  // reports `missing-secret` as an error because "notifications would be
+  // unsigned" — and the SMS path already refuses to send. The money paths must
+  // agree.
+  const church = await startChurchApp({ secrets: [CHURCH_WEBHOOK_SECRET] })
+  try {
+    const { payments, db } = loadGateway(
+      church,
+      baseSeed({ applicationRow: { ...application, apiKey: null, webhookSecretEncrypted: null } }),
+      { realSecretResolution: true }
+    )
+
+    const result = await payments.deliverQueuedNotification({
+      id: 'notif_1',
+      url: CHURCH_WEBHOOK_URL,
+      payload: JSON.stringify({ reference: 'CHURCH-0001', status: 'success' }),
+      applicationId: 'app_church',
+    })
+
+    assert.equal(result.success, false, 'an unsigned notification is not a delivery')
+    assert.equal(
+      church.requests.length,
+      0,
+      `no request may reach the partner without a signature; it got: ${JSON.stringify(
+        church.requests.map((r) => ({ path: r.path, headers: r.headers }))
+      )}`
+    )
+    // The refusal names its cause and is not dressed up as a partner reply: a
+    // status of 0 means "nothing was attempted", so the cron records a retry
+    // rather than a permanent rejection.
+    assert.equal(result.statusCode, 0, 'a local refusal must not masquerade as a partner HTTP status')
+    assert.match(String(result.error ?? ''), /sign/i, 'the reason must name the real cause')
+    assert.doesNotMatch(String(result.error ?? ''), /permanent/, 'a fixable local misconfiguration is not permanent')
+    const row = db.rows.internalNotification[0]
+    assert.notEqual(row.status, 'delivered')
+  } finally {
+    await church.close()
+  }
+})
+
+test('an application with NO usable signing secret must not POST an unsigned payout notification', async () => {
+  // The payout direction is the same hazard with more at stake: a partner that
+  // credits a member's account on an unsigned request is a forged-payout
+  // vector, and a payout marked "rejected" for our own missing key is an audit
+  // trail that blames the partner.
+  const church = await startChurchApp({ secrets: [CHURCH_WEBHOOK_SECRET] })
+  try {
+    const db = createFakeDb(
+      baseSeed({ applicationRow: { ...application, apiKey: null, webhookSecretEncrypted: null } })
+    )
+    const realAuth = loadTsModule<any>(srcPath('lib/application-auth.ts'), {})
+    const realSafeFetch = loadTsModule<{ validateSafeUrl: (url: string) => Promise<URL> }>(
+      'src/lib/safe-fetch.ts',
+      {}
+    )
+    const payouts = loadTsModule<any>('src/lib/payouts.ts', {
+      [srcPath('lib/db.ts')]: { db },
+      [srcPath('lib/tenant-credentials.ts')]: {
+        resolveTenantOrPlatformCredentials: async () => null,
+      },
+      [srcPath('lib/application-auth.ts')]: realAuth,
+      [srcPath('lib/safe-fetch.ts')]: {
+        safeFetch: async (input: any, init?: any) =>
+          fetch(String(input).replace('https://church.test', church.url), init),
+        validateSafeUrl: realSafeFetch.validateSafeUrl,
+      },
+    })
+
+    const result = await payouts.deliverQueuedPayoutNotification({
+      id: 'pnotif_1',
+      url: CHURCH_WEBHOOK_URL,
+      payload: JSON.stringify({ reference: 'CHURCH-OUT-0001', status: 'success', direction: 'payout' }),
+      applicationId: 'app_church',
+    })
+
+    assert.equal(result.success, false, 'an unsigned payout notification is not a delivery')
+    assert.equal(result.statusCode, 0)
+    assert.match(String(result.error ?? ''), /sign/i, 'the reason must name the real cause')
+    assert.equal(
+      church.requests.length,
+      0,
+      `no payout may reach the partner unsigned; it got: ${JSON.stringify(church.requests.map((r) => r.headers))}`
+    )
+  } finally {
+    await church.close()
+  }
+})

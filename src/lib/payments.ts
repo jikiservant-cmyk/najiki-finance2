@@ -547,6 +547,29 @@ async function postSignedPartnerWebhook(opts: {
   fallbackSecrets?: Array<string | null | undefined>
 }): Promise<{ ok: boolean; status: number; bodyText: string; usedUrl: string }> {
   const sendOnce = async (targetUrl: string, secret: string | null | undefined) => {
+    // Fail closed, and fail here rather than at each caller. With a null secret
+    // `buildNotificationHeaders` omits the signature headers — deliberately, so
+    // this module can sign "nothing" for non-signing uses — and the request
+    // would go out as an unsigned body. A partner answers 401 with no clue why,
+    // we treat 4xx as permanent, and the notification is marked dead for a
+    // reason that is ours, not theirs. This is also what `describeApplicationWebhook`
+    // calls undeliverable ("notifications would be unsigned") and what the SMS
+    // path already refuses.
+    //
+    // Status 0 matches the convention used for local refusals elsewhere in this
+    // file (an unsafe URL is also 0) and is deliberately not a 4xx: nothing was
+    // attempted, so it must not be recorded as a permanent partner rejection.
+    if (!secret || !String(secret).trim()) {
+      return {
+        ok: false,
+        status: 0,
+        bodyText:
+          'Refusing to send an unsigned notification: no usable signing secret for this application. ' +
+          'Rotate the webhook secret in Setup, or check APP_ENCRYPTION_KEY if a secret is stored but cannot be decrypted.',
+        usedUrl: targetUrl,
+      }
+    }
+
     const headers = buildNotificationHeaders(secret, opts.payloadString)
     const res = await safeFetch(targetUrl, {
       method: 'POST',

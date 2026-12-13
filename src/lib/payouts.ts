@@ -798,6 +798,21 @@ export async function deliverQueuedPayoutNotification(row: {
   const extraFallbacks = [...(opts.fallbackSecrets ?? []), ...fallbackSigningSecretsFromRow(application)]
 
   const sendOnce = async (secret: string | null | undefined) => {
+    // Same rule as the collection path in `payments.ts`: a null secret makes
+    // `buildNotificationHeaders` omit the signature headers, and the request
+    // would reach the partner as an unsigned body that they can only answer
+    // with 401 — which we then record as a permanent rejection caused by us.
+    // Refuse locally instead, with a status of 0 ("nothing was attempted").
+    if (!secret || !String(secret).trim()) {
+      return {
+        ok: false,
+        status: 0,
+        bodyText:
+          'Refusing to send an unsigned payout notification: no usable signing secret for this application. ' +
+          'Rotate the webhook secret in Setup, or check APP_ENCRYPTION_KEY if a secret is stored but cannot be decrypted.',
+      }
+    }
+
     const headers = buildNotificationHeaders(secret, row.payload)
     const res = await safeFetch(effectiveUrl, {
       method: 'POST',
