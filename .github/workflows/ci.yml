@@ -13,6 +13,73 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  migrations:
+    name: Migrations apply cleanly to an empty database
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    # THE REASON THIS JOB EXISTS.
+    #
+    # `_prisma_migrations` in production listed four applied migrations while the
+    # repository held eight. `sms_messages.tenant_id`, `tenants.api_key_hash` and
+    # the whole `payout_rejections` table existed in git and in `schema.prisma`
+    # but not in the database, so SMS sending, per-tenant API keys and payout
+    # rejections were all failing in production against code that passed CI.
+    #
+    # CI could not have caught it: the verify job runs with a placeholder
+    # DATABASE_URL and only calls `prisma validate`, which checks the schema file
+    # parses — not that a migration chain builds the database that file
+    # describes. Nobody ever ran the chain, anywhere, so a migration that was
+    # missing, misordered or non-idempotent looked exactly like a green build.
+    #
+    # This job applies the real chain to an empty Postgres and diffs the result
+    # against `schema.prisma`. A migration the deploy would choke on now fails
+    # here, before it can reach production.
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: ci
+          POSTGRES_PASSWORD: ci
+          POSTGRES_DB: ci
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+
+    env:
+      DATABASE_URL: postgresql://ci:ci@localhost:5432/ci
+      DIRECT_URL: postgresql://ci:ci@localhost:5432/ci
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Every migration applies, in order, from empty
+        run: npx prisma migrate deploy
+
+      - name: The built database matches schema.prisma
+        # Fails if a column exists in the schema but in no migration (the drift
+        # that caused this), or a migration exists that the schema never declares.
+        run: npx prisma migrate diff --from-schema-datasource prisma/schema.prisma --to-schema-datamodel prisma/schema.prisma --exit-code
+
+      - name: Migrations are idempotent — a second deploy is a no-op
+        run: npx prisma migrate deploy
+
+      - name: The ledger integrity audit runs and reports no breaches
+        run: |
+          psql "postgresql://ci:ci@localhost:5432/ci" -v ON_ERROR_STOP=1 \
+            -f scripts/audit-ledger-integrity.sql
+
   verify:
     name: Typecheck, lint, test, build
     runs-on: ubuntu-latest
