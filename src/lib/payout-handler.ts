@@ -23,7 +23,7 @@ import { randomBytes } from 'crypto'
 import { db } from '@/lib/db'
 import { getPaymentProvider, getPayoutProviders, isPayoutCapable, providerDisplayName } from '@/lib/providers'
 import { CreatePayoutRequestSchema } from '@/lib/schemas'
-import { checkRateLimit, clientIdentifier } from '@/lib/rate-limit'
+import { checkRateLimit, clientIdentifier, tenantScopedKey } from '@/lib/rate-limit'
 import { findApplicationByApiKey } from '@/lib/application-auth'
 import { resolveTenantOrPlatformCredentials } from '@/lib/tenant-credentials'
 import { appRequiresTenantCredentials } from '@/lib/constants'
@@ -125,7 +125,20 @@ export async function handleCreatePayout(request: Request) {
 
     // A partner that can create deposits but is compromised must not be able to
     // drain wallets at deposit speed. 10/min per key is generous for payouts.
-    const keyDecision = await checkRateLimit('payouts-key', apiKey, { tokens: 10, window: '1 m', timeoutMs: 3000 })
+    //
+    // The identifier is a hash, never the credential: `checkRateLimit` builds
+    // `name:identifier` and hands it to Upstash as the Redis key, so passing the
+    // raw key wrote a live API key into the Redis keyspace.
+    //
+    // Tenancy is not applied here because the body has not been read yet — the
+    // limiter deliberately runs before the parse so a bad key cannot force an
+    // allocation. A per-tenant bucket therefore comes from the authenticated
+    // identity, added below once `findApplicationByApiKey` has resolved it.
+    const keyDecision = await checkRateLimit(
+      'payouts-key',
+      tenantScopedKey(apiKey, null),
+      { tokens: 10, window: '1 m', timeoutMs: 3000 }
+    )
     if (!keyDecision.ok) return rateLimitResponse(keyDecision)
 
     // ── Body read with a cap applied DURING the read ─────────────────────────
@@ -157,6 +170,21 @@ export async function handleCreatePayout(request: Request) {
         { error: 'Invalid or inactive application, or invalid API key' },
         { status: 401 }
       )
+    }
+
+    // A tenant key gets its own quota on top of the application-wide one, so one
+    // SACCO cannot exhaust a sibling's allowance now that both may share a key.
+    // Checked here because only now is the tenant known; a caller over its
+    // tenant bucket has already passed the application check above, so the
+    // tighter of the two applies.
+    const keyTenant = auth?.tenant ?? null
+    if (keyTenant) {
+      const tenantDecision = await checkRateLimit(
+        'payouts-tenant-key',
+        tenantScopedKey(apiKey, keyTenant.code),
+        { tokens: 10, window: '1 m', timeoutMs: 3000 }
+      )
+      if (!tenantDecision.ok) return rateLimitResponse(tenantDecision)
     }
 
     // ── 4. Idempotency, scoped to the application ────────────────────────────

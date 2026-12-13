@@ -243,6 +243,7 @@ function loadPayout(apiKeyFor: (key: string) => any) {
     [srcPath('lib/rate-limit.ts')]: {
       checkRateLimit: async () => ({ ok: true }),
       clientIdentifier: () => '127.0.0.1',
+      tenantScopedKey: (key: string, tenant?: string | null) => `test_${tenant ?? 'app'}_${key.length}`,
     },
     [srcPath('lib/providers/index.ts')]: {
       getPaymentProvider: () => ({
@@ -455,6 +456,7 @@ test('GET /api/payouts/[reference] — a tenant key cannot read another tenant\'
     [srcPath('lib/rate-limit.ts')]: {
       checkRateLimit: async () => ({ ok: true }),
       clientIdentifier: () => '127.0.0.1',
+      tenantScopedKey: (key: string, tenant?: string | null) => `test_${tenant ?? 'app'}_${key.length}`,
     },
   })
   db.rows.payoutIntent = [seededPayout()]
@@ -477,6 +479,7 @@ test('GET /api/payments/[reference] — a tenant key cannot read another tenant\
     [srcPath('lib/rate-limit.ts')]: {
       checkRateLimit: async () => ({ ok: true }),
       clientIdentifier: () => '127.0.0.1',
+      tenantScopedKey: (key: string, tenant?: string | null) => `test_${tenant ?? 'app'}_${key.length}`,
     },
   })
   db.rows.paymentIntent = [seededPayment()]
@@ -510,6 +513,7 @@ test('POST /api/payments — a tenant key cannot deposit into another tenant', a
     [srcPath('lib/rate-limit.ts')]: {
       checkRateLimit: async () => ({ ok: true }),
       clientIdentifier: () => '127.0.0.1',
+      tenantScopedKey: (key: string, tenant?: string | null) => `test_${tenant ?? 'app'}_${key.length}`,
     },
     [srcPath('lib/providers/index.ts')]: {
       getPaymentProvider: () => ({
@@ -589,6 +593,7 @@ test('POST /api/messaging/send — a tenant key cannot send as another tenant', 
     [srcPath('lib/rate-limit.ts')]: {
       checkRateLimit: async () => ({ ok: true }),
       clientIdentifier: () => '127.0.0.1',
+      tenantScopedKey: (key: string, tenant?: string | null) => `test_${tenant ?? 'app'}_${key.length}`,
     },
     [srcPath('lib/sms-store.ts')]: {
       smsStore: {
@@ -635,6 +640,7 @@ test('POST /api/messaging/send — a tenant key stamps the message with its own 
     [srcPath('lib/rate-limit.ts')]: {
       checkRateLimit: async () => ({ ok: true }),
       clientIdentifier: () => '127.0.0.1',
+      tenantScopedKey: (key: string, tenant?: string | null) => `test_${tenant ?? 'app'}_${key.length}`,
     },
     [srcPath('lib/sms-store.ts')]: {
       smsStore: {
@@ -707,6 +713,7 @@ test('GET /api/messaging/sms/[reference] — a tenant key cannot read another te
     [srcPath('lib/rate-limit.ts')]: {
       checkRateLimit: async () => ({ ok: true }),
       clientIdentifier: () => '127.0.0.1',
+      tenantScopedKey: (key: string, tenant?: string | null) => `test_${tenant ?? 'app'}_${key.length}`,
     },
   })
   db.rows.smsMessage = [
@@ -737,4 +744,71 @@ test('GET /api/messaging/sms/[reference] — a tenant key cannot read another te
     { params: Promise.resolve({ reference: 'SMS-LUN-1' }) }
   )
   assert.equal(res.status, 404, 'another tenant\'s message must be indistinguishable from missing')
+})
+
+/* ── rate limits ─────────────────────────────────────────────────────────── */
+
+test('an API key is never written into a rate-limit bucket name', async () => {
+  // The bucket key is the Redis key (`name:identifier`). Passing the raw key as
+  // the identifier writes a live credential into the Redis keyspace, where it
+  // can be read back with KEYS/SCAN and is retained by the provider.
+  const rl = loadTsModule<any>('src/lib/rate-limit.ts', {})
+  const key = 'njk_live_supersecretkeyvalue1234567890abcdef'
+  const scoped = rl.tenantScopedKey(key, 'kun-sac')
+  const unscoped = rl.tenantScopedKey(key, null)
+
+  assert.ok(!scoped.includes(key), `the raw key must not appear: ${scoped}`)
+  assert.ok(!unscoped.includes(key), `the raw key must not appear: ${unscoped}`)
+  // Hashing must be stable, or every call gets a fresh bucket and the limiter
+  // stops limiting.
+  assert.equal(rl.tenantScopedKey(key, 'kun-sac'), scoped)
+  assert.equal(rl.tenantScopedKey(key, null), unscoped)
+  // And distinct, or two tenants share a bucket again.
+  assert.notEqual(rl.tenantScopedKey(key, 'kun-sac'), rl.tenantScopedKey(key, 'lun-sac'))
+})
+
+test('two tenants on one application key get separate rate-limit buckets', async () => {
+  const calls: string[] = []
+  const handler = loadTsModule<any>('src/lib/payout-handler.ts', {
+    [CORSMODULE]: { paymentCorsHeaders: () => new Response(null, { status: 204 }) },
+    [srcPath('lib/db.ts')]: { db: createFakeDb({ application: [APPLICATION], tenant: TENANTS.map(tenantColumns) }) },
+    '@/lib/db': { db: createFakeDb({ application: [APPLICATION], tenant: TENANTS.map(tenantColumns) }) },
+    [srcPath('lib/application-auth.ts')]: { findApplicationByApiKey: KUN_TENANT_AUTH },
+    [srcPath('lib/rate-limit.ts')]: {
+      checkRateLimit: async (name: string, identifier: string) => {
+        calls.push(identifier)
+        return { ok: true }
+      },
+      clientIdentifier: () => '127.0.0.1',
+      tenantScopedKey: (key: string, tenant?: string | null) => `tenant_${tenant ?? 'app'}_${key.length}`,
+    },
+  })
+
+  await handler.handleCreatePayout(
+    new Request('https://gateway.najiki.app/api/payouts', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${KUN_KEY}` },
+      body: JSON.stringify({
+        applicationCode: 'sacco',
+        tenantCode: 'kun-sac',
+        amount: 1000,
+        currency: 'UGX',
+        phoneNumber: '256744827730',
+        idempotencyKey: 'rate-limit-scope-0001',
+      }),
+    })
+  )
+
+  // Nothing that reached the limiter may contain the raw credential...
+  assert.ok(
+    calls.every((c) => !c.includes(KUN_KEY)),
+    `the raw key reached the limiter: ${calls.join(', ')}`
+  )
+  // ...and the tenant bucket must actually be tenant-scoped, or the two SACCOs
+  // still share one counter.
+  const tenantBuckets = calls.filter((c) => c.includes('kun-sac'))
+  assert.ok(
+    tenantBuckets.length > 0,
+    `expected a tenant-scoped bucket, got: ${JSON.stringify(calls)}`
+  )
 })

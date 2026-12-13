@@ -1,3 +1,4 @@
+import { createHash } from 'crypto'
 /**
  * Shared rate limiter (Upstash Redis primary + bounded in-process sliding-window fallback).
  *
@@ -215,6 +216,37 @@ export async function checkRateLimit(
  * denies rather than allows. The reverse (a per-request unique key) would mean
  * no limit at all.
  */
+/**
+ * Derive the limiter identifier for a presented API key, optionally scoped to a
+ * tenant.
+ *
+ * Two problems are solved at once, and they have to be solved together:
+ *
+ *   * **The key must not be the bucket name.** `checkRateLimit` builds
+ *     `${name}:${identifier}` and hands it to Upstash as the Redis key. Passing
+ *     the raw credential wrote a live API key into the Redis keyspace, where
+ *     `SCAN`/`KEYS` returns it and the provider retains it. The identifier is a
+ *     SHA-256 prefix instead — the same reasoning as `hashApiKey`, minus the
+ *     need for the hash to be reversible.
+ *
+ *   * **Tenants must not share a bucket.** Keyed on the credential alone, two
+ *     SACCOs behind one key share a quota, so one scripting payouts silently
+ *     starves the other. Scoping the hash by the resolved tenant code gives
+ *     each tenant its own counter.
+ *
+ * `tenantCode` is null for an application-level key, which keeps the previous
+ * whole-application behaviour for that key — a deliberate, documented change
+ * from "everyone shares", not an accident.
+ */
+export function tenantScopedKey(apiKey: string, tenantCode: string | null | undefined): string {
+  const scope = String(tenantCode ?? '').trim().toLowerCase()
+  const digest = createHash('sha256')
+    .update(`najiki-finance2:rate-limit:${scope}:${String(apiKey ?? '')}`)
+    .digest('hex')
+    .slice(0, 24)
+  return scope ? `tenant_${scope}_${digest}` : `app_${digest}`
+}
+
 export function clientIdentifier(request: Request): string {
   const resolved = resolveClientIp({
     forwardedFor: request.headers.get('x-forwarded-for'),

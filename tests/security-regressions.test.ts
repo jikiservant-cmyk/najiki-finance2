@@ -249,6 +249,7 @@ function loadPayoutHarness() {
     [srcPath('lib/rate-limit.ts')]: {
       checkRateLimit: async () => ({ ok: true }),
       clientIdentifier: () => '127.0.0.1',
+      tenantScopedKey: (key: string, tenant?: string | null) => `test_${tenant ?? 'app'}_${key.length}`,
     },
     [srcPath('lib/providers/index.ts')]: {
       getPaymentProvider: () => ({
@@ -339,6 +340,7 @@ function loadDepositHarness() {
     [srcPath('lib/rate-limit.ts')]: {
       checkRateLimit: async () => ({ ok: true }),
       clientIdentifier: () => '127.0.0.1',
+      tenantScopedKey: (key: string, tenant?: string | null) => `test_${tenant ?? 'app'}_${key.length}`,
     },
     [srcPath('lib/application-auth.ts')]: {
       findApplicationByApiKey: async () => null,

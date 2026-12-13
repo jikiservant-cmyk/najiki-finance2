@@ -35,7 +35,7 @@ import { NextResponse } from 'next/server'
 import { db } from '@/lib/db'
 import { findApplicationByApiKey } from '@/lib/application-auth'
 import { maskRecipient } from '@/lib/recipient-mask'
-import { checkRateLimit } from '@/lib/rate-limit'
+import { checkRateLimit, tenantScopedKey } from '@/lib/rate-limit'
 
 /** Higher than the send limit: polling status is cheap and read-only. */
 const READ_TOKENS_PER_MINUTE = 240
@@ -57,7 +57,7 @@ export async function GET(
       return NextResponse.json({ error: 'Invalid or missing API key' }, { status: 401 })
     }
 
-    const decision = await checkRateLimit('sms-status', apiKey, {
+    const decision = await checkRateLimit('sms-status', tenantScopedKey(apiKey, null), {
       tokens: READ_TOKENS_PER_MINUTE,
       window: '1 m',
     })

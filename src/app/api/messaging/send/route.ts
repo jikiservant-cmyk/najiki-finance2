@@ -2,7 +2,7 @@ import { NextResponse } from 'next/server'
 import { after } from 'next/server'
 import { smsStore, SMS_COST_PLACEHOLDER, SmsDailyLimitError, SmsIdempotencyConflictError } from '@/lib/sms-store'
 import { smsQueue } from '@/lib/sms-queue'
-import { checkRateLimit, clientIdentifier } from '@/lib/rate-limit'
+import { checkRateLimit, clientIdentifier, tenantScopedKey } from '@/lib/rate-limit'
 import { findApplicationByApiKey } from '@/lib/application-auth'
 import { db } from '@/lib/db'
 import {
@@ -121,7 +121,10 @@ export async function POST(request: Request) {
       )
     }
 
-    const keyDecision = await checkRateLimit('sms-key', apiKey, { tokens: 60, window: '1 m' })
+    const keyDecision = await checkRateLimit('sms-key', tenantScopedKey(apiKey, null), {
+      tokens: 60,
+      window: '1 m',
+    })
     if (!keyDecision.ok) {
       return NextResponse.json(
         { error: keyDecision.message },

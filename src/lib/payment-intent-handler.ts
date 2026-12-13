@@ -24,7 +24,7 @@ import { processPayment } from '@/lib/payments'
 import { resolveTenantOrPlatformCredentials } from '@/lib/tenant-credentials'
 import { resolveTenantForApplication } from '@/lib/tenant-resolution'
 import { isPlatformFeeType, appRequiresTenantCredentials } from '@/lib/constants'
-import { checkRateLimit, clientIdentifier } from '@/lib/rate-limit'
+import { checkRateLimit, clientIdentifier, tenantScopedKey } from '@/lib/rate-limit'
 import { readJsonWithLimit } from '@/lib/request-body'
 import { findApplicationByApiKey } from '@/lib/application-auth'
 import { presentPaymentFailure } from '@/lib/payment-errors'
@@ -135,7 +135,14 @@ export async function handleCreatePaymentIntent(request: Request) {
       return NextResponse.json({ error: 'Missing or invalid authorization header' }, { status: 401 })
     }
 
-    const keyDecision = await checkRateLimit('payments-key', apiKey, { tokens: 20, window: '1 m', timeoutMs: 3000 })
+    // Hashed, never the credential: `checkRateLimit` builds `name:identifier`
+    // and passes it to Upstash as the Redis key. Tenancy is applied below once
+    // auth resolves — the body has not been read yet here by design.
+    const keyDecision = await checkRateLimit(
+      'payments-key',
+      tenantScopedKey(apiKey, null),
+      { tokens: 20, window: '1 m', timeoutMs: 3000 }
+    )
     if (!keyDecision.ok) return rateLimitResponse(keyDecision)
 
     // Read with the cap applied DURING the read — `request.json()` buffers the
@@ -163,6 +170,19 @@ export async function handleCreatePaymentIntent(request: Request) {
         { error: 'Invalid or inactive application, or invalid API key' },
         { status: 401 }
       )
+    }
+
+    // A tenant key gets its own deposit quota so one tenant cannot exhaust a
+    // sibling's allowance. Checked after auth because only then is the tenant
+    // known; the application-wide bucket above still applies.
+    const keyTenant = auth?.tenant ?? null
+    if (keyTenant) {
+      const tenantDecision = await checkRateLimit(
+        'payments-tenant-key',
+        tenantScopedKey(apiKey, keyTenant.code),
+        { tokens: 20, window: '1 m', timeoutMs: 3000 }
+      )
+      if (!tenantDecision.ok) return rateLimitResponse(tenantDecision)
     }
 
     // 3. Idempotency scoped to application

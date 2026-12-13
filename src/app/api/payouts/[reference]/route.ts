@@ -9,7 +9,7 @@
 
 import { NextResponse } from 'next/server'
 import { db } from '@/lib/db'
-import { checkRateLimit, clientIdentifier } from '@/lib/rate-limit'
+import { checkRateLimit, clientIdentifier, tenantScopedKey } from '@/lib/rate-limit'
 import { findApplicationByApiKey } from '@/lib/application-auth'
 import { safeJsonObject } from '@/lib/json'
 import { fundingStatusFromMetadata, isTerminalPayoutStatus } from '@/lib/payout-policy'
@@ -67,7 +67,7 @@ export async function GET(
         { status: ipDecision.status, headers: ipDecision.retryAfter ? { 'Retry-After': ipDecision.retryAfter } : {} }
       )
     }
-    const keyDecision = await checkRateLimit('get-payout-key', apiKey, { tokens: 60, window: '1 m' })
+    const keyDecision = await checkRateLimit('get-payout-key', tenantScopedKey(apiKey, null), { tokens: 60, window: '1 m' })
     if (!keyDecision.ok) {
       return NextResponse.json(
         { error: keyDecision.message },

@@ -307,7 +307,7 @@ test('loss: cancelling a payout whose send already claimed it is refused, not re
     [srcPath('lib/tenant-credentials.ts')]: {
       resolveTenantOrPlatformCredentials: async () => ({ source: 'tenant', credentials: {} }),
     },
-    [srcPath('lib/rate-limit.ts')]: { checkRateLimit: async () => ({ ok: true }), clientIdentifier: () => 'ip' },
+    [srcPath('lib/rate-limit.ts')]: { checkRateLimit: async () => ({ ok: true }), clientIdentifier: () => 'ip', tenantScopedKey: (key: string, tenant?: string | null) => `test_${tenant ?? 'app'}_${key.length}` },
     [srcPath('lib/providers/index.ts')]: {
       getPaymentProvider: () => ({ async sendPayout() { return { success: true, status: 'processing' } } }),
       getPayoutProviders: () => ['livepay'],
@@ -355,7 +355,7 @@ test('loss: cancelling a payout still pending with no provider id does refund', 
     [srcPath('lib/tenant-credentials.ts')]: {
       resolveTenantOrPlatformCredentials: async () => ({ source: 'tenant', credentials: {} }),
     },
-    [srcPath('lib/rate-limit.ts')]: { checkRateLimit: async () => ({ ok: true }), clientIdentifier: () => 'ip' },
+    [srcPath('lib/rate-limit.ts')]: { checkRateLimit: async () => ({ ok: true }), clientIdentifier: () => 'ip', tenantScopedKey: (key: string, tenant?: string | null) => `test_${tenant ?? 'app'}_${key.length}` },
     [srcPath('lib/providers/index.ts')]: {
       getPaymentProvider: () => ({}),
       getPayoutProviders: () => ['livepay'],
@@ -399,7 +399,7 @@ function loadCreateHandler(db: any) {
     [srcPath('lib/tenant-credentials.ts')]: {
       resolveTenantOrPlatformCredentials: async () => ({ source: 'tenant', credentials: {} }),
     },
-    [srcPath('lib/rate-limit.ts')]: { checkRateLimit: async () => ({ ok: true }), clientIdentifier: () => 'ip' },
+    [srcPath('lib/rate-limit.ts')]: { checkRateLimit: async () => ({ ok: true }), clientIdentifier: () => 'ip', tenantScopedKey: (key: string, tenant?: string | null) => `test_${tenant ?? 'app'}_${key.length}` },
     [srcPath('lib/providers/index.ts')]: {
       getPaymentProvider: () => ({
         async sendPayout() {
