@@ -472,7 +472,7 @@ model PayoutIntent {
   ambiguous     Boolean @default(false)
 
   createdAt    DateTime  @map("created_at") @default(now())
-  updatedAt    DateTime  @updatedAt @map("updated_at")
+  updatedAt    DateTime  @default(now()) @updatedAt @map("updated_at")
   completedAt  DateTime? @map("completed_at")
   lastPolledAt DateTime? @map("last_polled_at")
 
@@ -606,7 +606,7 @@ model PayoutNotification {
   lastResponseBody   String?   @map("last_response_body")
 
   createdAt DateTime @map("created_at") @default(now())
-  updatedAt DateTime @updatedAt @map("updated_at")
+  updatedAt DateTime @default(now()) @updatedAt @map("updated_at")
 
   @@index([payoutIntentId])
   @@index([status, nextRetryAt])

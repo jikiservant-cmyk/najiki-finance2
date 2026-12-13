@@ -40,9 +40,15 @@ CREATE TABLE IF NOT EXISTS public.payout_rejections (
     created_at        TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
 
     CONSTRAINT payout_rejections_pkey PRIMARY KEY (id),
+    -- RESTRICT, matching `PayoutRejection.application` in schema.prisma. A
+    -- required relation with no `onDelete` is Restrict by default, and the
+    -- schema is the authority the drift check compares against: this said
+    -- CASCADE, so a database built by the chain disagreed with the datamodel.
+    -- Deleting an application that has recorded refusals should be refused
+    -- anyway — the table exists to prove what a partner was told.
     CONSTRAINT payout_rejections_application_id_fkey
         FOREIGN KEY (application_id) REFERENCES public.applications(id)
-        ON UPDATE CASCADE ON DELETE CASCADE,
+        ON UPDATE CASCADE ON DELETE RESTRICT,
     CONSTRAINT payout_rejections_tenant_id_fkey
         FOREIGN KEY (tenant_id) REFERENCES public.tenants(id)
         ON UPDATE CASCADE ON DELETE SET NULL
