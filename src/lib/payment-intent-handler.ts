@@ -26,6 +26,7 @@ import { resolveTenantForApplication } from '@/lib/tenant-resolution'
 import { isPlatformFeeType, appRequiresTenantCredentials } from '@/lib/constants'
 import { checkRateLimit, clientIdentifier, tenantScopedKey } from '@/lib/rate-limit'
 import { readJsonWithLimit } from '@/lib/request-body'
+import { checkPayoutPhone } from '@/lib/payout-security'
 import { findApplicationByApiKey } from '@/lib/application-auth'
 import { presentPaymentFailure } from '@/lib/payment-errors'
 
@@ -161,6 +162,29 @@ export async function handleCreatePaymentIntent(request: Request) {
 
     const normalised = normaliseBody(rawBody)
     const validatedBody = CreatePaymentRequestSchema.parse(normalised)
+
+    // ── The destination must be dialable ──────────────────────────────────────
+    //
+    // The payout path has always run `checkPayoutPhone`; the deposit path relied
+    // on the schema's `min(9).max(15)` alone, which accepts any 9–15 character
+    // string — `123456789012345` is not a Ugandan mobile, and `'; DROP TABLE--`
+    // is not a number at all. Both were persisted to
+    // `payment_intents.phone_number` and passed to the provider.
+    //
+    // Same helper, same reason: a collection is meant for a member's phone.
+    // Deliberately not auto-correcting — a deposit to a number we had to guess
+    // at is one whose money we cannot deliver, and the caller should hear about
+    // it while they can still fix the request.
+    const destination = checkPayoutPhone(validatedBody.phoneNumber)
+    if (!destination.ok) {
+      return NextResponse.json(
+        {
+          error: `Invalid destination number: ${destination.detail}`,
+          code: `PAYMENT_PHONE_${destination.reason}`,
+        },
+        { status: 400 }
+      )
+    }
 
     const auth = await findApplicationByApiKey(apiKey, { code: validatedBody.applicationCode })
     const application = auth?.application ?? null
