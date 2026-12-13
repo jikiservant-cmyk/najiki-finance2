@@ -111,17 +111,35 @@ test('a tenant with NO secret still signs with the application secret, and says 
   )
 })
 
+/**
+ * Seal `text` under a key this process provably does not hold.
+ *
+ * Why not just load the encryption module a second time: it derives its key
+ * from `process.env.APP_ENCRYPTION_KEY`, so with a valid key exported (as CI
+ * does) both instances use the SAME key and the ciphertext decrypts fine. That
+ * made this test pass locally only because the shell had no key at all and each
+ * module instance fell back to its own random dev key — a test that depended on
+ * an environment variable being *absent*. Deriving the key here makes the
+ * ciphertext foreign in every environment.
+ */
+function sealWithForeignKey(text: string): string {
+  const key = crypto.createHash('sha256').update('a-key-this-process-does-not-hold').digest()
+  const iv = crypto.randomBytes(12)
+  const cipher = crypto.createCipheriv('aes-256-gcm', key, iv)
+  const enc = Buffer.concat([cipher.update(text, 'utf8'), cipher.final()])
+  return `${iv.toString('hex')}:${cipher.getAuthTag().toString('hex')}:${enc.toString('hex')}`
+}
+
 test('a tenant secret that will not decrypt refuses instead of falling back', () => {
   const { mod } = loadSigning()
   // Sealed with a key this process does not hold — the shape of a rotated
   // APP_ENCRYPTION_KEY. Falling back would silently re-share a key the operator
   // deliberately scoped, so resolution must stop.
-  const foreign = loadTsModule<any>(srcPath('lib/encryption.ts'), {})
   const resolution = mod.resolveOutboundSigningSecrets({
     tenant: {
       id: 't_kun',
       code: 'kun-sac',
-      webhookSecretEncrypted: foreign.encrypt(KUN_SECRET),
+      webhookSecretEncrypted: sealWithForeignKey(KUN_SECRET),
     },
     application: { code: 'sacco', webhookSecretEncrypted: null, apiKey: 'app_api_key_should_not_be_used' },
   })
