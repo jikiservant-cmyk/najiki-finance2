@@ -150,6 +150,18 @@ model Tenant {
   createdAt             DateTime               @map("created_at") @default(now())
   updatedAt             DateTime               @map("updated_at") @updatedAt
 
+  /// SHA-256 of this tenant's own Na'jiki API key, hex. NULL means the tenant
+  /// has no key of its own and still authenticates via its application key.
+  /// Present so that a SACCO tenant's credential can authorise exactly one
+  /// tenant's money instead of the whole application's. Same one-way
+  /// reasoning as `Application.apiKeyHash` — see `src/lib/api-keys.ts`.
+  apiKeyHash            String?                @unique @map("api_key_hash")
+
+  /// Last four characters of the tenant's key, for the dashboard. Not secret.
+  apiKeyHint            String?                @map("api_key_hint")
+
+  apiKeyRotatedAt       DateTime?              @map("api_key_rotated_at")
+
   paymentIntents        PaymentIntent[]
   tenantProviderConfigs TenantProviderConfig[]
   wallets               WalletAccount[]

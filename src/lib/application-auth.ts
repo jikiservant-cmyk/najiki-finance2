@@ -83,6 +83,21 @@ export interface ApplicationAuthResult {
   }
   /** True when the match came from the legacy cleartext column. */
   usedLegacyPlaintextKey: boolean
+  /**
+   * The tenant this key belongs to, when it is a per-tenant key. `null` for an
+   * application-level key, which carries no tenant authority of its own.
+   *
+   * Every caller that accepts a `tenantCode` from the request MUST compare it
+   * against this and refuse a mismatch. A tenant key is authority over exactly
+   * one tenant's money — see `assertTenantScope` in `tenant-key-scope.ts`.
+   */
+  tenant: { id: string; code: string } | null
+  /**
+   * `'tenant'` when the presented key resolved to a tenant row, `'application'`
+   * when it resolved to the application's own key. Present on every result so a
+   * caller cannot forget to consider it.
+   */
+  keyScope: 'application' | 'tenant'
 }
 
 /**
@@ -105,6 +120,55 @@ export async function findApplicationByApiKey(
 ): Promise<ApplicationAuthResult | null> {
   const apiKey = String(rawApiKey ?? '').trim()
   if (!apiKey) return null
+
+  // ── Per-tenant key (checked first) ──────────────────────────────────────
+  //
+  // A tenant key authenticates as its tenant, and only its tenant. This lookup
+  // is deliberately separate from the application lookup below rather than a
+  // fallback chain: the two credential namespaces never cross, so an
+  // application key can never be interpreted as a tenant key or vice versa.
+  //
+  // The tenant's application is returned alongside it so `filter.code` can be
+  // honoured — a key issued for `sacco` must not authenticate a request that
+  // names `church`.
+  const byTenantKey = await db.tenant.findFirst({
+    where: {
+      apiKeyHash: hashApiKey(apiKey),
+      isActive: true,
+    },
+    select: {
+      id: true,
+      code: true,
+      applicationId: true,
+    },
+  })
+
+  if (byTenantKey) {
+    // Two reads rather than a nested include: the tenant row alone does not
+    // carry the application's webhook configuration, and the explicit query
+    // makes the `isActive` requirement obvious instead of implied.
+    const tenantApplication = await db.application.findFirst({
+      where: {
+        id: byTenantKey.applicationId,
+        isActive: true,
+        ...(filter.code ? { code: filter.code } : {}),
+      },
+      select: APPLICATION_AUTH_SELECT,
+    })
+
+    if (tenantApplication) {
+      return {
+        application: tenantApplication,
+        usedLegacyPlaintextKey: false,
+        tenant: { id: byTenantKey.id, code: byTenantKey.code },
+        keyScope: 'tenant',
+      }
+    }
+
+    // A valid tenant key whose application is inactive, or whose application
+    // does not match the one named in the request, authenticates nothing.
+    return null
+  }
 
   const byHash = await db.application.findFirst({
     where: {
@@ -142,7 +206,7 @@ export async function findApplicationByApiKey(
         // Ignore if test mock encryption differs
       }
     }
-    return { application: byHash, usedLegacyPlaintextKey: false }
+    return { application: byHash, usedLegacyPlaintextKey: false, tenant: null, keyScope: 'application' }
   }
 
   const byPlaintext = await db.application.findFirst({
@@ -162,7 +226,7 @@ export async function findApplicationByApiKey(
       `[auth] Application "${byPlaintext.code}" authenticated against the legacy cleartext ` +
         `api_key column. Run \`npm run db:migrate-api-keys\` to hash it.`
     )
-    return { application: byPlaintext, usedLegacyPlaintextKey: true }
+    return { application: byPlaintext, usedLegacyPlaintextKey: true, tenant: null, keyScope: 'application' }
   }
 
   return null

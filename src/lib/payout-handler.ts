@@ -319,6 +319,55 @@ export async function handleCreatePayout(request: Request) {
       tenants.find((t) => t.code === tenantResolution.tenantCode) ??
       tenants.find((t) => t.code.toLowerCase() === tenantResolution.tenantCode.toLowerCase())!
 
+    // ── A tenant key spends only its own tenant ─────────────────────────────
+    //
+    // `resolvePayoutTenant` accepts any tenantCode belonging to the application,
+    // because an application-level key legitimately acts for all of them. A
+    // per-tenant key does not: it is authority over exactly one SACCO's money,
+    // and honouring a `tenantCode` outside that scope would let kun-sac drain
+    // lun-sac simply by naming it. This is the whole point of issuing the key,
+    // so the mismatch is refused before the debit — same position, same
+    // evidence, as the platform-credentials refusal above.
+    //
+    // `auth` is captured in a local because `application` being non-null does
+    // not narrow the original binding for the compiler.
+    const tenantKey = auth?.tenant ?? null
+    if (tenantKey && tenantKey.id !== tenant.id) {
+      console.error(
+        `[payouts] REFUSED cross-tenant payout keyScope=tenant ` +
+          `keyTenant="${tenantKey.code}" requestedTenant="${tenant.code}" ` +
+          `app="${application.code}"`
+      )
+      const detail =
+        `This API key belongs to tenant "${tenantKey.code}" and cannot ` +
+        `withdraw from "${tenant.code}". A per-tenant key acts for its own ` +
+        'tenant only.'
+      await recordPayoutRejection({
+        applicationId: application.id,
+        tenantId: tenant.id,
+        tenantCode: tenant.code,
+        httpStatus: 409,
+        code: 'PAYOUT_TENANT_KEY_SCOPE_MISMATCH',
+        reason: 'TENANT_KEY_SCOPE_MISMATCH',
+        detail,
+        amount: validatedBody.amount,
+        currency: validatedBody.currency,
+        phoneNumber: validatedBody.phoneNumber,
+        idempotencyKey: validatedBody.idempotencyKey,
+        credentialSource: 'tenant',
+        stage: 'payout-handler:tenant-key-scope',
+      })
+      return NextResponse.json(
+        {
+          error: detail,
+          code: 'TENANT_KEY_SCOPE_MISMATCH',
+          keyTenant: tenantKey.code,
+          requestedTenant: tenant.code,
+        },
+        { status: 409 }
+      )
+    }
+
     // The tenant's own provider preference wins when the caller did not name one.
     if (tenant.defaultProviderId && !requestedProvider) {
       const tenantProvider = await db.provider.findFirst({

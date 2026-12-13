@@ -45,6 +45,7 @@ export type PayoutRejectionReason =
   | 'ABOVE_MAXIMUM'
   | 'INSUFFICIENT_FUNDS'
   | 'POLICY_REFUSED'
+  | 'TENANT_KEY_SCOPE_MISMATCH'
 
 export interface PayoutRejectionInput {
   applicationId: string
