@@ -318,6 +318,38 @@ export async function reversePayoutDebit(input: {
 // Initiation
 // ─────────────────────────────────────────────────────────────────────────────
 
+/**
+ * Record that the hand-off to the provider has STARTED, before it is attempted.
+ *
+ * `pending` with no provider id used to mean two different things: "nothing was
+ * ever sent" and "a send is in flight right now". No part of the system could
+ * tell them apart, and one part *depended* on the distinction:
+ * `handleCancelPayout` treats `status='pending' AND provider_payout_id IS NULL`
+ * as proof that the provider was never called, and refunds the debit on it.
+ *
+ * That proof was false. `processPayout` did not touch the row until the
+ * provider had already answered, so for the whole duration of the call — up to
+ * the 20s timeout, longer under retries — a payout whose money was already on
+ * its way still looked exactly like one that had never been sent. A partner
+ * cancelling in that window was refunded, and when the provider confirmed the
+ * transfer the row was written `success` over a `failed` row whose debit was
+ * already reversed: the member was paid and the tenant was paid back.
+ *
+ * Writing this marker BEFORE `sendPayout` makes the state honest. From here the
+ * row is `processing`, the cancel claim can no longer match it, and the refusal
+ * it gets is the truth — the money may already be moving.
+ *
+ * Only a `pending` row is touched, so a webhook that settled the payout while
+ * credentials were being resolved is never overwritten (`count === 0`).
+ */
+export async function markPayoutInFlight(input: { payoutIntentId: string }): Promise<boolean> {
+  const claimed = await db.payoutIntent.updateMany({
+    where: { id: input.payoutIntentId, status: 'pending' },
+    data: { status: 'processing' },
+  })
+  return claimed.count > 0
+}
+
 export interface PayoutProcessResult {
   status: string
   failureReason: string | null
@@ -388,6 +420,10 @@ export async function processPayout(data: {
   if (typeof providerClient.sendPayout !== 'function') {
     throw new Error(`Provider ${providerCode} cannot send money — no payout adapter.`)
   }
+
+  // Everything above only reads. From this line on money may move, so the row
+  // must stop claiming "nothing was ever sent" — see `markPayoutInFlight`.
+  await markPayoutInFlight({ payoutIntentId })
 
   let response
   try {
