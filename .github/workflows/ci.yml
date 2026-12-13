@@ -105,6 +105,31 @@ jobs:
             migrate-diff.err
           if-no-files-found: ignore
 
+      - name: Publish the migration diff to the job summary
+        # Logs and artifacts are both served from blob storage; the job summary
+        # is part of the run record itself, so it is readable wherever the API
+        # is. This is what makes a drift failure diagnosable.
+        if: always()
+        run: |
+          {
+            echo "## Migration drift: database built by the chain vs schema.prisma"
+            echo
+            if [ -s migrate-diff.sql ]; then
+              echo '```sql'
+              cat migrate-diff.sql
+              echo '```'
+            fi
+            if [ -s migrate-diff.err ]; then
+              echo '### diff errors'
+              echo '```'
+              cat migrate-diff.err
+              echo '```'
+            fi
+            if [ ! -s migrate-diff.sql ] && [ ! -s migrate-diff.err ]; then
+              echo 'No drift.'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
       - name: Migrations are idempotent — a second deploy is a no-op
         run: npx prisma migrate deploy
 
