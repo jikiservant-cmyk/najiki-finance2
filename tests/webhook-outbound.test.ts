@@ -827,3 +827,215 @@ test('payout delivery honours a tenant-scoped secret and never falls back to the
     await church.close()
   }
 })
+
+test('PENTEST: a tenant-signed notification must not be retried with the shared application key', async () => {
+  // ATTACK
+  // ------
+  // The application API key is the *shared* credential: every tenant in an
+  // application can be signed with it. If a tenant-signed notification is
+  // retried with that key after a 401, the tenant's notification becomes
+  // verifiable by a key the tenant does not control — which is exactly the
+  // sharing `resolveOutboundSigningSecrets` refuses to introduce as a
+  // *candidate*.
+  //
+  // The attack needs only that the partner's verifier reject the first
+  // attempt (misconfigured deployment, rolled secret, or a deliberately
+  // induced 401). The fallback ladder then re-signs with the shared key.
+  const TENANT_SECRET = 'kun-sac-own-webhook-secret-000000003'
+  const SHARED_APP_KEY = 'app_shared_admin_key_000000000001'
+
+  // The partner accepts ONLY the shared application key; it rejects the tenant
+  // secret. If the gateway downgrades, this server says 200.
+  const church = await startChurchApp({ secrets: [SHARED_APP_KEY] })
+  try {
+    const encryption = loadTsModule<any>(srcPath('lib/encryption.ts'), {})
+    const db = createFakeDb(baseSeed())
+    const realSafeFetch = loadTsModule<{ validateSafeUrl: (url: string) => Promise<URL> }>(
+      'src/lib/safe-fetch.ts',
+      {}
+    )
+    const payments = loadTsModule<any>('src/lib/payments.ts', {
+      [srcPath('lib/db.ts')]: { db },
+      [srcPath('lib/tenant-credentials.ts')]: {
+        resolveTenantOrPlatformCredentials: async () => null,
+      },
+      [srcPath('lib/application-auth.ts')]: loadTsModule<any>(srcPath('lib/application-auth.ts'), {}),
+      [srcPath('lib/outbound-signing.ts')]: loadTsModule<any>('src/lib/outbound-signing.ts', {
+        [srcPath('lib/encryption.ts')]: encryption,
+      }),
+      [srcPath('lib/safe-fetch.ts')]: {
+        safeFetch: async (input: any, init?: any) =>
+          fetch(String(input).replace('https://church.test', church.url), init),
+        validateSafeUrl: realSafeFetch.validateSafeUrl,
+      },
+    })
+
+    const outcome = await payments.deliverQueuedNotification(
+      {
+        id: 'notif_1',
+        url: CHURCH_WEBHOOK_URL,
+        payload: JSON.stringify({ reference: 'CHURCH-0001', status: 'success' }),
+        applicationId: 'app_church',
+      },
+      {
+        fallbackSecret: SHARED_APP_KEY,
+        tenant: {
+          id: 'tenant_grace',
+          code: 'grace-church',
+          webhookSecretEncrypted: encryption.encrypt(TENANT_SECRET),
+        },
+      }
+    )
+
+    // Every request that reached the partner must be signed with the TENANT key.
+    for (const request of church.requests) {
+      assert.equal(
+        churchVerify(request.body, request.headers, [TENANT_SECRET]).ok,
+        true,
+        'a tenant-scoped notification must never be re-signed with a shared key'
+      )
+    }
+    assert.equal(
+      outcome.success,
+      false,
+      'a partner that rejects the tenant key must not be satisfied by the shared key'
+    )
+  } finally {
+    await church.close()
+  }
+})
+
+test('PENTEST: a tenant-signed payout must not be retried with the shared application key', async () => {
+  // Same attack as test 17, on the direction where money leaves. A payout
+  // notification the tenant key could not satisfy must not become satisfiable
+  // by the application-wide credential.
+  const TENANT_SECRET = 'lun-sac-own-webhook-secret-000000004'
+  const SHARED_APP_KEY = 'app_shared_admin_key_000000000002'
+
+  const church = await startChurchApp({ secrets: [SHARED_APP_KEY] })
+  try {
+    const encryption = loadTsModule<any>(srcPath('lib/encryption.ts'), {})
+    const db = createFakeDb(baseSeed())
+    const realSafeFetch = loadTsModule<{ validateSafeUrl: (url: string) => Promise<URL> }>(
+      'src/lib/safe-fetch.ts',
+      {}
+    )
+    const payouts = loadTsModule<any>('src/lib/payouts.ts', {
+      [srcPath('lib/db.ts')]: { db },
+      [srcPath('lib/tenant-credentials.ts')]: {
+        resolveTenantOrPlatformCredentials: async () => null,
+      },
+      [srcPath('lib/application-auth.ts')]: loadTsModule<any>(srcPath('lib/application-auth.ts'), {}),
+      [srcPath('lib/outbound-signing.ts')]: loadTsModule<any>('src/lib/outbound-signing.ts', {
+        [srcPath('lib/encryption.ts')]: encryption,
+      }),
+      [srcPath('lib/safe-fetch.ts')]: {
+        safeFetch: async (input: any, init?: any) =>
+          fetch(String(input).replace('https://church.test', church.url), init),
+        validateSafeUrl: realSafeFetch.validateSafeUrl,
+      },
+    })
+
+    const outcome = await payouts.deliverQueuedPayoutNotification(
+      {
+        id: 'pnotif_1',
+        url: CHURCH_WEBHOOK_URL,
+        payload: JSON.stringify({ reference: 'CHURCH-OUT-0003', status: 'success', direction: 'payout' }),
+        applicationId: 'app_church',
+      },
+      {
+        fallbackSecret: SHARED_APP_KEY,
+        tenant: {
+          id: 'tenant_grace',
+          code: 'grace-church',
+          webhookSecretEncrypted: encryption.encrypt(TENANT_SECRET),
+        },
+      }
+    )
+
+    for (const request of church.requests) {
+      assert.equal(
+        churchVerify(request.body, request.headers, [TENANT_SECRET]).ok,
+        true,
+        'a tenant-scoped payout must never be re-signed with a shared key'
+      )
+    }
+    assert.equal(outcome.success, false)
+  } finally {
+    await church.close()
+  }
+})
+
+test('PENTEST: the QStash fallback must not publish an unsigned notification', async () => {
+  // ATTACK PATH
+  // -----------
+  // `enqueueWebhookNotification` delivers directly first, then hands transient
+  // failures to QStash. The QStash publish builds its headers from the CALLER's
+  // `data.webhookSecret` — which callers populate from `webhookSecretFromRow`,
+  // i.e. null when the application has no usable secret. QStash then delivers
+  // that unsigned body with retries, and the gateway records it as dispatched.
+  //
+  // So the direct path fails closed (status 0) and the *backup* path quietly
+  // does what the direct path refuses to do.
+  const church = await startChurchApp({ secrets: [CHURCH_WEBHOOK_SECRET] })
+  const published: Array<{ url: string; body: string; headers: Record<string, string> }> = []
+  try {
+    const db = createFakeDb(baseSeed())
+    const payments = loadTsModule<any>('src/lib/payments.ts', {
+      [srcPath('lib/db.ts')]: { db },
+      [srcPath('lib/tenant-credentials.ts')]: {
+        resolveTenantOrPlatformCredentials: async () => null,
+      },
+      [srcPath('lib/application-auth.ts')]: loadTsModule<any>(srcPath('lib/application-auth.ts'), {}),
+      // Real resolver, real encryption instance.
+      [srcPath('lib/outbound-signing.ts')]: loadTsModule<any>('src/lib/outbound-signing.ts', {}),
+      [srcPath('lib/safe-fetch.ts')]: {
+        // A transient failure so the code reaches the QStash fallback.
+        safeFetch: async () => new Response('upstream boom', { status: 503 }),
+        validateSafeUrl: async (url: string) => new URL(url),
+      },
+      '@upstash/qstash': {
+        Client: class SpyQStash {
+          async publish(args: any) {
+            published.push({ url: args.url, body: args.body, headers: args.headers ?? {} })
+          }
+          async publishJSON() {
+            throw new Error('must publish the signed string, not re-stringify')
+          }
+        },
+      },
+    })
+
+    process.env.QSTASH_TOKEN = 'qstash_token_present'
+    try {
+      await payments.enqueueWebhookNotification({
+        paymentIntentId: 'pi_church_1',
+        reference: 'CHURCH-0001',
+        status: 'success',
+        amount: 20000,
+        currency: 'UGX',
+        providerPaymentId: 'LP_TX_9001',
+        applicationId: 'app_church',
+        webhookUrl: CHURCH_WEBHOOK_URL,
+        webhookSecret: null, // what webhookSecretFromRow returns with no secret
+        fallbackWebhookSecret: null,
+        externalEntityId: 'member_42',
+        tenantId: 'tenant_grace',
+        tenantCode: 'grace-church',
+        paymentTypeCode: 'tithe',
+        metadata: { paymentTypeCode: 'tithe' },
+      })
+    } finally {
+      delete process.env.QSTASH_TOKEN
+    }
+
+    for (const job of published) {
+      assert.ok(
+        job.headers['X-Najiki-Signature'],
+        `an unsigned notification was queued for delivery: ${JSON.stringify(job.headers)}`
+      )
+    }
+  } finally {
+    await church.close()
+  }
+})

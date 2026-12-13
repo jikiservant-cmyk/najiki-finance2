@@ -243,3 +243,63 @@ test('a good apiKey with a placeholder accountNo is still refused', async () => 
     `expected the refusal to be logged, got: ${JSON.stringify(warnings)}`
   )
 })
+
+test('PENTEST: filler longer than 10 characters is still refused', async () => {
+  // The guard refuses anything under 10 characters, and that threshold is what
+  // a careless implementation leans on. Real filler is longer than that:
+  // "todo-todo-todo", "your-api-key", "no-account-yet", "0000000000".
+  const FILLERS = [
+    'todo-todo-todo',
+    'your-api-key',
+    'no-account-yet',
+    '0000000000',
+    '0000000000000',
+    'xxxxxxxxxxxx',
+    'testtesttest',
+    'test-key-12345678',
+    'REPLACE_ME_PLEASE',
+    'insert-key-here',
+  ]
+
+  const mod = loadTsModule<any>('src/lib/tenant-credentials.ts', {})
+  const missed: string[] = []
+  for (const filler of FILLERS) {
+    // An attacker's goal is to have filler accepted as a real credential.
+    if (!mod.looksLikePlaceholderCredential(filler)) missed.push(filler)
+  }
+
+  assert.deepEqual(missed, [], `filler accepted as a real credential: ${JSON.stringify(missed)}`)
+})
+
+test('PENTEST: plausible REAL credentials are never refused (false-positive check)', async () => {
+  // The dangerous direction for a filter on the money path. A false positive
+  // means a working tenant silently stops transacting, so every shape a real
+  // LivePay key or Ugandan account number can plausibly take is checked here.
+  const REAL_VALUES = [
+    'lp_live_9f4a2c7e1b8d3f6a0c5e',
+    'LPK-2024-a83f19bc',
+    'sk_live_51H8xQ2eZvKYlo2C',
+    '1002345678',
+    '0772419384',
+    '256772419384',
+    'ACCT-2291847',
+    'njk_live_partner_api_key_fallback',
+    'a83f19bc66e04d5f9b2c7a1e8d3f6b0c',
+    'KUNITY-SACCO-2024',
+    'api-key-prod-8842',
+    'TELLER-0042',
+    'test-webhook-secret-xx',
+  ]
+
+  const mod = loadTsModule<any>('src/lib/tenant-credentials.ts', {})
+  const wronglyRefused: string[] = []
+  for (const value of REAL_VALUES) {
+    if (mod.looksLikePlaceholderCredential(value)) wronglyRefused.push(value)
+  }
+
+  assert.deepEqual(
+    wronglyRefused,
+    [],
+    `real credential refused (would stop a working tenant): ${JSON.stringify(wronglyRefused)}`
+  )
+})

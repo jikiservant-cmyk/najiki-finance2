@@ -55,6 +55,29 @@ export type OutboundSigningResolution = {
   warnings: string[]
 }
 
+/**
+ * Tenants already warned about, so the shared-key notice is emitted once per
+ * tenant rather than once per notification.
+ *
+ * A delivery is not a rare event: the live table holds thousands of rows, and
+ * the retry worker re-resolves on every attempt. Warning on each one turned a
+ * useful "this tenant is still on the shared key" into log volume that buries
+ * every other warning in production — the opposite of what the notice is for.
+ * The *risk* itself is unchanged by repeating the message, so the first
+ * occurrence carries the information and the rest is noise.
+ *
+ * Keyed by tenant code/id and bounded: an unbounded Set keyed on attacker-
+ * influenceable strings would be a slow memory leak, so it is capped and simply
+ * stops tracking (and resumes warning) past the cap.
+ */
+const WARNED_TENANTS = new Set<string>()
+const MAX_WARNED_TENANTS = 1000
+
+/** Exposed for tests: forget which tenants have been warned about. */
+export function resetOutboundSigningWarnings(): void {
+  WARNED_TENANTS.clear()
+}
+
 type TenantRow = {
   id?: string | null
   code?: string | null
@@ -111,12 +134,18 @@ export function resolveOutboundSigningSecrets(input: {
   // ── 2. No tenant secret: the application secret, said out loud ─────────────
   const applicationSecret = application ? applicationSecretFromRow(application) : null
   if (applicationSecret) {
+    // Once per tenant, not once per notification — see WARNED_TENANTS.
     if (tenant) {
-      warnings.push(
-        `[outbound-signing] tenant=${tenantLabel} has no signing secret of its own — signing with the ` +
-          `application secret, which every tenant in "${application?.code ?? 'this application'}" shares. ` +
-          `Set a tenant secret in Setup to scope it.`
-      )
+      const warnKey = `${application?.code ?? '?'}:${tenant.id ?? tenantLabel}`
+      if (!WARNED_TENANTS.has(warnKey)) {
+        warnings.push(
+          `[outbound-signing] tenant=${tenantLabel} has no signing secret of its own — signing with the ` +
+            `application secret, which every tenant in "${application?.code ?? 'this application'}" shares. ` +
+            `Set a tenant secret in Setup to scope it.`
+        )
+        if (WARNED_TENANTS.size >= MAX_WARNED_TENANTS) WARNED_TENANTS.clear()
+        WARNED_TENANTS.add(warnKey)
+      }
     }
     return {
       primary: applicationSecret,

@@ -78,10 +78,54 @@ export function looksLikePlaceholderCredential(value: string): boolean {
   if (!raw) return true
   const lower = raw.toLowerCase()
   if (PLACEHOLDER_VALUES.has(lower)) return true
-  // `xxx`, `aaaa`, `0000`, `1111` — one character repeated.
-  if (/^(.)\1{2,}$/.test(raw)) return true
   // Anything under 10 characters cannot be a LivePay key or an account number.
   if (raw.length < 10) return true
+  // One character repeated to reach the length floor: `xxxxxxxxxxxx`,
+  // `0000000000000`, `----------`.
+  if (/^(.)\1{2,}$/.test(raw)) return true
+
+  const tokens = lower.split(/[^a-z0-9]+/).filter(Boolean)
+  if (tokens.length === 0) return true
+
+  /**
+   * The words people type when a field is optional and they want to move on.
+   * Deliberately broad, because the decision below only fires when the value is
+   * made of NOTHING ELSE — one real token anywhere is enough to accept it.
+   */
+  const fillerWords = new Set([
+    'todo', 'tbd', 'fixme', 'placeholder', 'example', 'sample', 'dummy', 'fake',
+    'test', 'testing', 'temp', 'temporary', 'changeme', 'change', 'your', 'yours',
+    'insert', 'replace', 'here', 'no', 'not', 'yet', 'none', 'null', 'undefined',
+    'na', 'pending', 'available', 'later', 'default', 'secret', 'password',
+    'key', 'apikey', 'api', 'token', 'account', 'number', 'value', 'xxx', 'aaa', 'abc',
+    'foo', 'bar', 'me', 'please', 'put', 'enter', 'set',
+  ])
+
+  /**
+   * A numeric token that could not be a real account number: one digit
+   * repeated, or a counting sequence. `1002345678` and `0772419384` are
+   * plausible and must be accepted — refusing a real account number would
+   * stop a working tenant, which is the one failure this guard must not have.
+   */
+  const numericFiller = (t: string) =>
+    /^\d+$/.test(t) &&
+    (new Set(t).size <= 1 || ['12345678', '123456789', '1234567890', '0123456789', '1111111111'].includes(t))
+
+  // `testtesttest`, `dummydummy`: one filler word repeated to reach the floor.
+  if (tokens.length === 1) {
+    const stripped = tokens[0].replace(/\d+$/, '')
+    if (stripped.length >= 6 && /^(.{2,8})\1+$/.test(stripped) && fillerWords.has(RegExp.$1)) return true
+  }
+
+  // THE RULE: filler is a value with nothing real in it. Every token is either
+  // a filler word or an implausible number. One genuine token — `live`,
+  // `prod`, `webhook`, a random hex segment — means this is a credential and
+  // it is accepted, even if it also contains "test" or "key".
+  if (tokens.every((t) => fillerWords.has(t) || numericFiller(t))) return true
+
+  // Markers that identify a form template regardless of the rest:
+  // `REPLACE_ME_PLEASE`, `YOUR_API_KEY_HERE`.
+  if (/replace_?me|insert_?here|your_?api|change_?me|put_?your|enter_?your/i.test(raw)) return true
   return false
 }
 

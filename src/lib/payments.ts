@@ -683,7 +683,14 @@ export async function deliverQueuedNotification(
       url: effectiveUrl,
       payloadString: row.payload,
       primarySecret,
-      fallbackSecret: opts.fallbackSecret || application?.apiKey || null,
+      // The fallback list must obey the same rule as `primarySecret`. Building
+      // it inline as `opts.fallbackSecret || application?.apiKey` bypassed the
+      // `source === 'tenant'` guard above: a tenant-signed notification that
+      // drew a 401 was re-signed with the SHARED application key, so the
+      // partner's verifier accepted a notification the tenant key could not
+      // satisfy. A tenant that has its own secret gets exactly one candidate —
+      // that secret — and nothing that other tenants also hold.
+      fallbackSecret: signing.source === 'tenant' ? null : opts.fallbackSecret || application?.apiKey || null,
       fallbackSecrets: extraFallbacks,
     })
 
@@ -725,6 +732,19 @@ async function publishSignedViaQStash(
   payloadString: string,
   secret: string | null | undefined
 ): Promise<void> {
+  // The same fail-closed rule as the direct send. This is the *backup* path, so
+  // it is easy to assume the direct path already vetted the secret — but the
+  // secret here comes from the caller (`data.webhookSecret`, itself nullable),
+  // not from the resolver the direct path uses. With a null secret
+  // `buildNotificationHeaders` emits no signature headers, and QStash delivers
+  // an unsigned body with three retries while the gateway records the row as
+  // dispatched — quietly undoing the refusal the direct path just made.
+  if (!secret || !String(secret).trim()) {
+    throw new Error(
+      'Refusing to publish an unsigned notification to QStash: no usable signing secret. ' +
+        'The caller must resolve a secret before scheduling delivery.'
+    )
+  }
   await client.publish({
     url,
     body: payloadString,

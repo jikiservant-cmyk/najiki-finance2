@@ -853,7 +853,12 @@ export async function deliverQueuedPayoutNotification(row: {
 
     if (!attempt.ok && (attempt.status === 401 || attempt.status === 403)) {
       const tried = new Set<string>(primarySecret ? [primarySecret] : [])
-      const candidates = [opts.fallbackSecret, ...extraFallbacks].filter(
+      // A tenant that has its own secret gets exactly one candidate: itself.
+      // `opts.fallbackSecret` is the application API key — shared by every
+      // tenant — so accepting it here would let a payout the tenant key could
+      // not satisfy be satisfied by the credential all its siblings hold.
+      const sharedCandidates = signing.source === 'tenant' ? [] : [opts.fallbackSecret]
+      const candidates = [...sharedCandidates, ...extraFallbacks].filter(
         (s): s is string => typeof s === 'string' && s.trim().length > 0 && !tried.has(s)
       )
       for (const candidate of candidates) {

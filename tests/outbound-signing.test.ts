@@ -180,3 +180,105 @@ test('a retried notification re-signs with the tenant key, not the shared applic
     'the degraded (tenant-less) resolution must not verify a tenant-signed retry'
   )
 })
+
+test('PENTEST: a tenant with no secret cannot borrow a sibling\'s', () => {
+  // The core boundary, stated as an attack: kun has no secret, lun has one. The
+  // resolution for kun must contain nothing lun's key can verify — no primary,
+  // no fallback, no "try the sibling".
+  const { mod, encryption } = loadSigning()
+  const resolution = mod.resolveOutboundSigningSecrets({
+    tenant: { id: 't_kun', code: 'kun-sac', webhookSecretEncrypted: null },
+    application: { code: 'sacco', webhookSecretEncrypted: null, apiKey: null },
+  })
+
+  assert.equal(resolution.primary, null, 'a tenant with no secret must not borrow one')
+  assert.deepEqual(resolution.fallbacks, [], 'no candidate may be offered')
+
+  // Sign lun's secret over the same payload: kun's (empty) resolution must not
+  // verify it, and lun's signature must not verify under kun's material.
+  const payload = JSON.stringify({ reference: 'SACCO-DEP-SHARED' })
+  const lunHeaders = buildNotificationHeaders(LUN_SECRET, payload, 1_700_000_000_000)
+  assert.equal(verifies(payload, lunHeaders, KUN_SECRET), false)
+  assert.equal(verifies(payload, lunHeaders, LUN_SECRET), true)
+})
+
+test('PENTEST: an empty or whitespace tenant secret is not treated as a valid key', () => {
+  const { mod, encryption } = loadSigning()
+  for (const junk of ['', '   ', '\n\t']) {
+    const resolution = mod.resolveOutboundSigningSecrets({
+      tenant: { id: 't_kun', code: 'kun-sac', webhookSecretEncrypted: encryption.encrypt(junk) },
+      application: { code: 'sacco', webhookSecretEncrypted: encryption.encrypt(APP_SECRET), apiKey: null },
+    })
+    assert.notEqual(resolution.source, 'tenant', 'an empty decrypted value is not a secret')
+    // It warns and degrades to the application secret — acceptable, documented,
+    // and logged; what must not happen is signing with an empty key, which
+    // `buildNotificationHeaders` would treat as "no secret" and send unsigned.
+    assert.ok(String(resolution.primary ?? '').trim().length > 0)
+  }
+})
+
+test('PENTEST: a tenant secret is never offered as another tenant\'s fallback', () => {
+  const { mod, encryption } = loadSigning()
+  // lun has no secret; kun does. Resolving for lun must not surface kun's key.
+  const lun = mod.resolveOutboundSigningSecrets({
+    tenant: { id: 't_lun', code: 'lun-sac', webhookSecretEncrypted: null },
+    application: { code: 'sacco', webhookSecretEncrypted: encryption.encrypt(APP_SECRET), apiKey: null },
+  })
+  assert.equal(lun.primary, APP_SECRET)
+  assert.ok(
+    !lun.fallbacks.includes(KUN_SECRET),
+    `a sibling's secret leaked into the fallback list: ${JSON.stringify(lun.fallbacks)}`
+  )
+  assert.equal(lun.source, 'application')
+})
+
+test('PENTEST: the shared-key notice fires once per tenant, not once per notification', () => {
+  // Operational, not cryptographic — but a warning that fires on every delivery
+  // is worse than no warning: at production volume it drowns the log it exists
+  // to appear in. The risk does not change by repeating the message.
+  const { mod, encryption } = loadSigning()
+  mod.resetOutboundSigningWarnings?.()
+
+  const application = { code: 'sacco', webhookSecretEncrypted: encryption.encrypt(APP_SECRET), apiKey: null }
+  const tenant = { id: 't_kun', code: 'kun-sac', webhookSecretEncrypted: null }
+
+  let first = 0
+  for (let i = 0; i < 25; i++) {
+    first += mod.resolveOutboundSigningSecrets({ tenant, application }).warnings.length
+  }
+  assert.equal(first, 1, `expected one notice for 25 deliveries, got ${first}`)
+
+  // A different tenant is a different fact and must still be reported.
+  const sibling = mod.resolveOutboundSigningSecrets({
+    tenant: { id: 't_lun', code: 'lun-sac', webhookSecretEncrypted: null },
+    application,
+  })
+  assert.equal(sibling.warnings.length, 1, 'each tenant gets its own notice')
+
+  // And the signing behaviour is unchanged by the memo.
+  assert.equal(sibling.source, 'application')
+  assert.equal(sibling.primary, APP_SECRET)
+})
+
+test('PENTEST: the once-per-tenant memo cannot be exhausted by attacker-supplied names', () => {
+  // The memo is keyed by tenant id/code. An unbounded Set keyed on
+  // attacker-influenceable strings is a slow memory leak, so it is capped.
+  const { mod, encryption } = loadSigning()
+  mod.resetOutboundSigningWarnings?.()
+  const application = { code: 'sacco', webhookSecretEncrypted: encryption.encrypt(APP_SECRET), apiKey: null }
+
+  for (let i = 0; i < 3000; i++) {
+    mod.resolveOutboundSigningSecrets({
+      tenant: { id: `t_${i}`, code: `tenant-${i}`, webhookSecretEncrypted: null },
+      application,
+    })
+  }
+  // No assertion on private state; the point is that this completes without
+  // unbounded growth and the resolver still behaves correctly afterwards.
+  const after = mod.resolveOutboundSigningSecrets({
+    tenant: { id: 't_final', code: 'final', webhookSecretEncrypted: null },
+    application,
+  })
+  assert.equal(after.source, 'application')
+  assert.equal(after.primary, APP_SECRET)
+})
