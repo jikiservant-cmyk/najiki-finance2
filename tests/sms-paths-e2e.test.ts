@@ -267,6 +267,7 @@ function buildHarness(application: Row = { id: 'app-church', code: 'church', nam
     [srcPath('lib/rate-limit.ts')]: {
       checkRateLimit: async () => ({ ok: true }),
       clientIdentifier: () => '203.0.113.9',
+      tenantScopedKey: (key: string, tenant?: string | null) => `test_${tenant ?? 'app'}_${key.length}`,
     },
     'next/server': { NextResponse, after: () => {} },
   }

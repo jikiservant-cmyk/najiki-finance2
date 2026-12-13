@@ -13,6 +13,143 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  migrations:
+    name: Migrations apply cleanly to an empty database
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    # THE REASON THIS JOB EXISTS.
+    #
+    # `_prisma_migrations` in production listed four applied migrations while the
+    # repository held eight. `sms_messages.tenant_id`, `tenants.api_key_hash` and
+    # the whole `payout_rejections` table existed in git and in `schema.prisma`
+    # but not in the database, so SMS sending, per-tenant API keys and payout
+    # rejections were all failing in production against code that passed CI.
+    #
+    # CI could not have caught it: the verify job runs with a placeholder
+    # DATABASE_URL and only calls `prisma validate`, which checks the schema file
+    # parses — not that a migration chain builds the database that file
+    # describes. Nobody ever ran the chain, anywhere, so a migration that was
+    # missing, misordered or non-idempotent looked exactly like a green build.
+    #
+    # This job applies the real chain to an empty Postgres and diffs the result
+    # against `schema.prisma`. A migration the deploy would choke on now fails
+    # here, before it can reach production.
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: ci
+          POSTGRES_PASSWORD: ci
+          POSTGRES_DB: ci
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+
+    env:
+      DATABASE_URL: postgresql://ci:ci@localhost:5432/ci
+      DIRECT_URL: postgresql://ci:ci@localhost:5432/ci
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Every migration applies, in order, from empty
+        run: npx prisma migrate deploy
+
+      - name: The built database matches schema.prisma
+        # Fails if the database built by the chain differs from schema.prisma —
+        # a column in the schema that no migration creates (the drift that caused
+        # this), or an object the chain creates that the schema never declares.
+        #
+        # The diff is written out BEFORE the exit code is applied, so a failure
+        # here is diagnosable from the uploaded artifact instead of only from the
+        # log: `--exit-code` is a flag, not a subcommand, so the output and the
+        # verdict are separate commands rather than one pipeline (which would
+        # swallow exit 2 through the pipe).
+        run: |
+          npx prisma migrate diff \
+            --from-schema-datasource prisma/schema.prisma \
+            --to-schema-datamodel prisma/schema.prisma \
+            --script > migrate-diff.sql 2> migrate-diff.err || true
+          echo "── prisma migrate diff (database -> schema.prisma) ──"
+          # `--script` writes "-- This is an empty migration." when there is no
+          # difference. That is the passing case, not drift: strip comments and
+          # blank lines before deciding, or a matching database looks broken.
+          real=$(grep -vE '^\s*(--.*)?$' migrate-diff.sql || true)
+          if [ -n "$real" ]; then
+            cat migrate-diff.sql
+            # Also emit each line as an annotation: annotations are part of the
+            # check run and stay readable when logs are not.
+            n=0
+            while IFS= read -r line; do
+              n=$((n+1))
+              [ "$n" -gt 40 ] && break
+              printf '::error title=migration-drift::%s\n' "${line//\%/%25}"
+            done < migrate-diff.sql
+            echo "The database built by the migration chain does not match schema.prisma."
+            exit 1
+          fi
+          if [ -s migrate-diff.err ]; then
+            cat migrate-diff.err
+            echo "prisma migrate diff failed to run; the diff above is the reason."
+            exit 1
+          fi
+          echo "No drift: the built database matches schema.prisma."
+
+      - name: Upload the migration diff
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: migrate-diff
+          path: |
+            migrate-diff.sql
+            migrate-diff.err
+          if-no-files-found: ignore
+
+      - name: Publish the migration diff to the job summary
+        # Logs and artifacts are both served from blob storage; the job summary
+        # is part of the run record itself, so it is readable wherever the API
+        # is. This is what makes a drift failure diagnosable.
+        if: always()
+        run: |
+          {
+            echo "## Migration drift: database built by the chain vs schema.prisma"
+            echo
+            if [ -s migrate-diff.sql ]; then
+              echo '```sql'
+              cat migrate-diff.sql
+              echo '```'
+            fi
+            if [ -s migrate-diff.err ]; then
+              echo '### diff errors'
+              echo '```'
+              cat migrate-diff.err
+              echo '```'
+            fi
+            if [ ! -s migrate-diff.sql ] && [ ! -s migrate-diff.err ]; then
+              echo 'No drift.'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Migrations are idempotent — a second deploy is a no-op
+        run: npx prisma migrate deploy
+
+      - name: The ledger integrity audit runs and reports no breaches
+        run: |
+          psql "postgresql://ci:ci@localhost:5432/ci" -v ON_ERROR_STOP=1 \
+            -f scripts/audit-ledger-integrity.sql
+
   verify:
     name: Typecheck, lint, test, build
     runs-on: ubuntu-latest

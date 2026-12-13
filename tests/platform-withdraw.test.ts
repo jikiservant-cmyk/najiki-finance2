@@ -210,14 +210,23 @@ test('the poll path refuses to reconcile a tenant payout on platform credentials
   )
   assert.match(payouts, /RECONCILE_CREDENTIALS_NOT_OWNED/, 'and name the refusal for the logs')
 
-  // Every resolution site must be followed by an ownership check. Two call
-  // sites exist today; the assertion is written so a third cannot slip in
-  // without one.
-  const resolutions = payouts.match(/resolveTenantOrPlatformCredentials\(/g) ?? []
-  const guards = payouts.match(/source\s*(===|!==)\s*'tenant'/g) ?? []
-  assert.equal(
-    guards.length,
-    resolutions.length,
-    `every credential resolution needs an ownership check (${resolutions.length} resolutions, ${guards.length} checks)`
-  )
+  // Every resolution site must be followed by an ownership check, close to the
+  // call. A bare file-wide count of `source === 'tenant'` was too weak a proxy:
+  // unrelated code that inspects a source string inflates the count and hides a
+  // missing guard, so each resolution is checked by looking at the code that
+  // follows it.
+  const resolutionOffsets: number[] = []
+  const resolutionPattern = /resolveTenantOrPlatformCredentials\(/g
+  let match: RegExpExecArray | null
+  while ((match = resolutionPattern.exec(payouts)) !== null) resolutionOffsets.push(match.index)
+
+  assert.ok(resolutionOffsets.length > 0, 'the poll path must resolve credentials somewhere')
+  for (const offset of resolutionOffsets) {
+    const nearby = payouts.slice(offset, offset + 1200)
+    assert.match(
+      nearby,
+      /source\s*(===|!==)\s*'tenant'/,
+      `every credential resolution needs an ownership check nearby (none within 1200 chars of offset ${offset})`
+    )
+  }
 })

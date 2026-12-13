@@ -1,7 +1,7 @@
 import { NextResponse } from 'next/server'
 import { db } from '@/lib/db'
 import { isAuthorizedTenantPoll } from '@/lib/tenant-resolution'
-import { checkRateLimit, clientIdentifier } from '@/lib/rate-limit'
+import { checkRateLimit, clientIdentifier, tenantScopedKey } from '@/lib/rate-limit'
 import { findApplicationByApiKey } from '@/lib/application-auth'
 import { safeJsonObject } from '@/lib/json'
 import {
@@ -63,7 +63,10 @@ export async function GET(
 
     const ipDecision = await checkRateLimit('get-payment-ip', clientIdentifier(request), { tokens: 120, window: '1 m' })
     if (!ipDecision.ok) return NextResponse.json({ error: ipDecision.message }, { status: ipDecision.status, headers: ipDecision.retryAfter ? { 'Retry-After': ipDecision.retryAfter } : {} })
-    const keyDecision = await checkRateLimit('get-payment-key', apiKey, { tokens: 60, window: '1 m' })
+    const keyDecision = await checkRateLimit('get-payment-key', tenantScopedKey(apiKey, null), {
+      tokens: 60,
+      window: '1 m',
+    })
     if (!keyDecision.ok) return NextResponse.json({ error: keyDecision.message }, { status: keyDecision.status, headers: keyDecision.retryAfter ? { 'Retry-After': keyDecision.retryAfter } : {} })
 
     const auth = await findApplicationByApiKey(apiKey)
@@ -97,6 +100,15 @@ export async function GET(
     const { searchParams } = new URL(request.url)
     const requestTenantCode = searchParams.get('tenantCode')
     const parsedIntentMetadata = safeJsonObject(paymentIntent.metadata)
+
+    // A per-tenant key is authority over one tenant's money. The legacy gate
+    // below accepts any tenant code the caller names, including the victim's
+    // own — so a tenant key is checked against its resolved tenant first, and
+    // fails closed before that path is reachable.
+    const tenantKey = auth?.tenant ?? null
+    if (tenantKey && paymentIntent.tenantId !== tenantKey.id) {
+      return NextResponse.json({ error: 'Payment not found' }, { status: 404 })
+    }
 
     if (paymentIntent.tenant) {
       let authorized = isAuthorizedTenantPoll({

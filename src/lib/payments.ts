@@ -4,6 +4,7 @@ import { resolveTenantOrPlatformCredentials } from './tenant-credentials'
 import { isPlatformFeeType, resolvePartnerWebhookUrl, appRequiresTenantCredentials } from './constants'
 import { toMinorUnits } from './money'
 import { fallbackSigningSecretsFromRow, webhookSecretFromRow } from './application-auth'
+import { resolveOutboundSigningSecrets } from './outbound-signing'
 import { safeJsonObject } from './json'
 
 export async function processPayment(data: {
@@ -547,6 +548,29 @@ async function postSignedPartnerWebhook(opts: {
   fallbackSecrets?: Array<string | null | undefined>
 }): Promise<{ ok: boolean; status: number; bodyText: string; usedUrl: string }> {
   const sendOnce = async (targetUrl: string, secret: string | null | undefined) => {
+    // Fail closed, and fail here rather than at each caller. With a null secret
+    // `buildNotificationHeaders` omits the signature headers — deliberately, so
+    // this module can sign "nothing" for non-signing uses — and the request
+    // would go out as an unsigned body. A partner answers 401 with no clue why,
+    // we treat 4xx as permanent, and the notification is marked dead for a
+    // reason that is ours, not theirs. This is also what `describeApplicationWebhook`
+    // calls undeliverable ("notifications would be unsigned") and what the SMS
+    // path already refuses.
+    //
+    // Status 0 matches the convention used for local refusals elsewhere in this
+    // file (an unsafe URL is also 0) and is deliberately not a 4xx: nothing was
+    // attempted, so it must not be recorded as a permanent partner rejection.
+    if (!secret || !String(secret).trim()) {
+      return {
+        ok: false,
+        status: 0,
+        bodyText:
+          'Refusing to send an unsigned notification: no usable signing secret for this application. ' +
+          'Rotate the webhook secret in Setup, or check APP_ENCRYPTION_KEY if a secret is stored but cannot be decrypted.',
+        usedUrl: targetUrl,
+      }
+    }
+
     const headers = buildNotificationHeaders(secret, opts.payloadString)
     const res = await safeFetch(targetUrl, {
       method: 'POST',
@@ -608,7 +632,12 @@ export async function deliverQueuedNotification(
     payload: string
     applicationId: string
   },
-  opts: { fallbackSecret?: string | null; fallbackSecrets?: string[] } = {}
+  opts: {
+    fallbackSecret?: string | null
+    fallbackSecrets?: string[]
+    /** The collection's tenant, so its own signing secret is used when it has one. */
+    tenant?: { id?: string; code?: string; webhookSecretEncrypted?: string | null } | null
+  } = {}
 ): Promise<{ success: boolean; error?: string; statusCode?: number; responseBody?: string }> {
   const application = await db.application.findUnique({
     where: { id: row.applicationId },
@@ -630,18 +659,38 @@ export async function deliverQueuedNotification(
     return { success: false, error: `Unsafe webhook URL: ${urlErr?.message}`, statusCode: 0 }
   }
 
-  const primarySecret = application ? webhookSecretFromRow(application) : null
-  const extraFallbacks = [
-    ...(opts.fallbackSecrets ?? []),
-    ...fallbackSigningSecretsFromRow(application),
-  ]
+  // Tenant-scoped signing: the collection's tenant signs with its own secret
+  // when it has one, so the application-wide key cannot verify it. A tenant
+  // without one keeps signing with the application secret and says so.
+  const signing = resolveOutboundSigningSecrets({
+    tenant: opts.tenant ?? null,
+    application: application ?? null,
+  })
+  for (const warning of signing.warnings) console.warn(warning)
+
+  const primarySecret = signing.primary
+  const extraFallbacks =
+    signing.source === 'tenant'
+      ? [...(opts.fallbackSecrets ?? [])]
+      : [
+          ...(opts.fallbackSecrets ?? []),
+          ...signing.fallbacks,
+          ...fallbackSigningSecretsFromRow(application),
+        ]
 
   try {
     const res = await postSignedPartnerWebhook({
       url: effectiveUrl,
       payloadString: row.payload,
       primarySecret,
-      fallbackSecret: opts.fallbackSecret || application?.apiKey || null,
+      // The fallback list must obey the same rule as `primarySecret`. Building
+      // it inline as `opts.fallbackSecret || application?.apiKey` bypassed the
+      // `source === 'tenant'` guard above: a tenant-signed notification that
+      // drew a 401 was re-signed with the SHARED application key, so the
+      // partner's verifier accepted a notification the tenant key could not
+      // satisfy. A tenant that has its own secret gets exactly one candidate —
+      // that secret — and nothing that other tenants also hold.
+      fallbackSecret: signing.source === 'tenant' ? null : opts.fallbackSecret || application?.apiKey || null,
       fallbackSecrets: extraFallbacks,
     })
 
@@ -683,6 +732,19 @@ async function publishSignedViaQStash(
   payloadString: string,
   secret: string | null | undefined
 ): Promise<void> {
+  // The same fail-closed rule as the direct send. This is the *backup* path, so
+  // it is easy to assume the direct path already vetted the secret — but the
+  // secret here comes from the caller (`data.webhookSecret`, itself nullable),
+  // not from the resolver the direct path uses. With a null secret
+  // `buildNotificationHeaders` emits no signature headers, and QStash delivers
+  // an unsigned body with three retries while the gateway records the row as
+  // dispatched — quietly undoing the refusal the direct path just made.
+  if (!secret || !String(secret).trim()) {
+    throw new Error(
+      'Refusing to publish an unsigned notification to QStash: no usable signing secret. ' +
+        'The caller must resolve a secret before scheduling delivery.'
+    )
+  }
   await client.publish({
     url,
     body: payloadString,

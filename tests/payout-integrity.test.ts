@@ -181,6 +181,15 @@ function loadPayouts(
       webhookSecretFromRow: () => 'njk_whsec_test',
       fallbackSigningSecretsFromRow: () => [],
     },
+    [srcPath('lib/outbound-signing.ts')]: {
+      resolveOutboundSigningSecrets: () => ({
+        primary: 'njk_whsec_test',
+        fallbacks: [],
+        source: 'application',
+        warnings: [],
+      }),
+      generateTenantWebhookSecret: () => 'njk_whsec_test',
+    },
     [srcPath('lib/safe-fetch.ts')]: {
       safeFetch: async () => {
         calls.notificationSends += 1

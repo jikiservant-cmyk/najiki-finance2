@@ -16,6 +16,22 @@
 import { randomBytes } from 'crypto'
 import { db } from './db'
 
+/**
+ * The literals retention writes over forgotten SMS fields.
+ *
+ * Defined here rather than imported from `retention-store` deliberately: that
+ * module pulls in the whole retention stack (db, redaction, notification
+ * signing), and `sms-store` is loaded bare by several tests and by the send
+ * route. Importing it turned a one-line comparison into a module graph the
+ * test harness could not resolve.
+ *
+ * They must not drift. The retention tests assert these values against the ones
+ * `retention-store.ts` actually writes, so a change there fails loudly instead
+ * of quietly re-breaking the retry path.
+ */
+const REDACTED_RECIPIENT = 'REDACTED'
+const REDACTED_SMS_BODY = '[REDACTED]'
+
 export type SmsStatus = 'queued' | 'pending' | 'unknown' | 'delivered' | 'failed'
 
 export interface SmsRequest {
@@ -62,8 +78,12 @@ function toSms(row: unknown): SmsRequest {
 
 export class SmsDailyLimitError extends Error {
   readonly retryAfter: number
-  constructor(retryAfter: number) {
-    super('Daily SMS limit reached for this application')
+  constructor(retryAfter: number, scope: 'application' | 'tenant' = 'application') {
+    super(
+      scope === 'tenant'
+        ? 'Daily SMS limit reached for this tenant'
+        : 'Daily SMS limit reached for this application'
+    )
     this.name = 'SmsDailyLimitError'
     this.retryAfter = retryAfter
   }
@@ -72,6 +92,7 @@ export class SmsDailyLimitError extends Error {
 function newSmsData(params: {
   recipient: string; message: string; applicationCode: string; providerCode: string
   cost: number; applicationId?: string | null; senderId?: string | null; idempotencyKey?: string | null
+  tenantId?: string | null
 }) {
   return {
     id: newId(), reference: newReference(), recipient: params.recipient,
@@ -79,6 +100,7 @@ function newSmsData(params: {
     applicationId: params.applicationId ?? null, applicationCode: params.applicationCode,
     providerCode: params.providerCode, cost: params.cost,
     senderId: params.senderId ?? null, idempotencyKey: params.idempotencyKey ?? null,
+    tenantId: params.tenantId ?? null,
   }
 }
 
@@ -111,6 +133,12 @@ export const smsStore = {
     senderId?: string | null
     idempotencyKey?: string | null
     dailyLimit: number
+    /**
+     * The tenant this message is sent for. Recorded so the delivery-status
+     * endpoint can scope a per-tenant key to its own history; a tenant-less
+     * send leaves it null.
+     */
+    tenantId?: string | null
   }): Promise<{ sms: SmsRequest; created: boolean }> => {
     const key = params.idempotencyKey?.trim() || null
 
@@ -126,22 +154,73 @@ export const smsStore = {
       const dayStart = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()))
       const dayEnd = new Date(dayStart.getTime() + 24 * 60 * 60 * 1000)
       if (key) {
+        // Scoped by TENANT as well as application. `idempotencyKey` is
+        // client-supplied, so application-wide dedup let one tenant present a
+        // sibling's key and receive that sibling's message record (or have a
+        // real send suppressed as "already sent"). A tenant-less send keeps its
+        // own namespace for the same reason — it must not collide with an
+        // attributed tenant's key either.
         const existing = await tx.smsMessage.findFirst({
-          where: { applicationId: params.applicationId, idempotencyKey: key },
+          where: {
+            applicationId: params.applicationId,
+            idempotencyKey: key,
+            tenantId: params.tenantId ?? null,
+          },
         })
         if (existing) {
-          if (existing.recipient !== params.recipient || existing.message !== params.message ||
-              (existing.senderId ?? null) !== (params.senderId ?? null)) {
+          // Retention replaces `recipient` with `REDACTED` in place once the
+          // message is older than the retention window (retention-store.ts),
+          // while the idempotency key has no TTL of its own. Comparing the
+          // recipient unconditionally therefore refused a legitimate retry of
+          // a message whose recipient had been forgotten, with an error
+          // blaming the partner for reusing a key for "a different SMS".
+          //
+          // The recipient is only comparable while it is still known. The rest
+          // of the row still identifies the intent, so a genuinely different
+          // message under a used key is still refused.
+          //
+          // The body is purged the same way, and later: once a message is old
+          // enough, `message` becomes `[REDACTED]`. Both fields are therefore
+          // only comparable while they are still known. Without this second
+          // guard the first fix only moved the window — a retry inside the
+          // recipient-redaction horizon worked, and the same retry a month
+          // later failed again, for a different reason.
+          const recipientComparable = !existing.recipientRedactedAt && existing.recipient !== REDACTED_RECIPIENT
+          const bodyComparable = existing.message !== REDACTED_SMS_BODY
+          if (
+            (recipientComparable && existing.recipient !== params.recipient) ||
+            (bodyComparable && existing.message !== params.message) ||
+            (existing.senderId ?? null) !== (params.senderId ?? null)
+          ) {
             throw new SmsIdempotencyConflictError()
           }
           return { sms: toSms(existing), created: false }
         }
       }
+      // ── Counted per TENANT when there is one ────────────────────────────────
+      //
+      // This ceiling used to count every message the application sent. Once a
+      // single application hosts several SACCOs and each holds its own key,
+      // that makes the ceiling a weapon between them: the busiest tenant spends
+      // it, and its sibling — which has sent nothing at all — is refused with
+      // 429 for the rest of the day. Demonstrated directly: kun had 0 messages
+      // that day and was rejected because lun had used all 10.
+      //
+      // A tenant-attributed message is therefore charged to its own tenant's
+      // day. An unattributed (application-level) send keeps the application
+      // namespace, exactly as an unattributed row keeps its own idempotency
+      // namespace, so legacy behaviour is unchanged for single-tenant apps.
+      const quotaScope = params.tenantId
+        ? { applicationId: params.applicationId, tenantId: params.tenantId }
+        : { applicationId: params.applicationId, tenantId: null }
       const sentToday = await tx.smsMessage.count({
-        where: { applicationId: params.applicationId, createdAt: { gte: dayStart, lt: dayEnd } },
+        where: { ...quotaScope, createdAt: { gte: dayStart, lt: dayEnd } },
       })
       if (sentToday >= params.dailyLimit) {
-        throw new SmsDailyLimitError(Math.max(1, Math.ceil((dayEnd.getTime() - now.getTime()) / 1000)))
+        throw new SmsDailyLimitError(
+          Math.max(1, Math.ceil((dayEnd.getTime() - now.getTime()) / 1000)),
+          params.tenantId ? 'tenant' : 'application'
+        )
       }
       const sms = await tx.smsMessage.create({
         data: { ...newSmsData({ ...params, idempotencyKey: key }), createdAt: now },

@@ -1,9 +1,12 @@
 import { NextResponse } from 'next/server'
 import { after } from 'next/server'
 import { smsStore, SMS_COST_PLACEHOLDER, SmsDailyLimitError, SmsIdempotencyConflictError } from '@/lib/sms-store'
+import { checkPayoutPhone } from '@/lib/payout-security'
+import { normalizeToE164 } from '@/lib/phone'
 import { smsQueue } from '@/lib/sms-queue'
-import { checkRateLimit, clientIdentifier } from '@/lib/rate-limit'
+import { checkRateLimit, clientIdentifier, tenantScopedKey } from '@/lib/rate-limit'
 import { findApplicationByApiKey } from '@/lib/application-auth'
+import { db } from '@/lib/db'
 import {
   SmsInputSchema,
   MAX_SMS_BODY_BYTES,
@@ -67,6 +70,35 @@ export async function POST(request: Request) {
     const { to, message, applicationCode, from, senderId, apiKey: bodyApiKey } = parsed.data
     const idempotencyKey = keyHeader || parsed.data.idempotencyKey || null
 
+    // ── The destination must be one a message can actually reach ──────────────
+    //
+    // `SmsInputSchema` checks the SHAPE (`^\+?[0-9]{9,15}$`), which every one of
+    // these passes. They are not phone numbers:
+    //
+    //   000000000000000 → normalizeToE164 → +25600000000000000  (17 digits)
+    //   123456789012345 → normalizeToE164 → +123456789012345    (no such country
+    //                                                             code/subscriber)
+    //   +254712345678   → a Kenyan mobile, refused by the money path
+    //
+    // Every one was accepted with `202 queued` and handed to the provider. The
+    // partner got a reference and their own tracking said the gateway had it;
+    // the message was billed and nobody received it. The failure surfaced only
+    // as spend with no delivery.
+    //
+    // Same rule as the money path, for the same reason: this gateway serves
+    // Ugandan mobile numbers, and a destination it cannot dial is a bug the
+    // caller should hear about synchronously, not a queued message.
+    const destination = checkPayoutPhone(to)
+    if (!destination.ok) {
+      return NextResponse.json(
+        {
+          error: `Invalid destination number: ${destination.detail}`,
+          code: `SMS_PHONE_${destination.reason}`,
+        },
+        { status: 400 }
+      )
+    }
+
     // 1. Resolve API key from Authorization header, x-api-key header, or body
     const authHeader = request.headers.get('Authorization')
     const xApiKey = request.headers.get('x-api-key')
@@ -83,13 +115,17 @@ export async function POST(request: Request) {
     }
 
     let application: any = null
+    // Hoisted out of the try so the tenant scope of the presented key is
+    // available further down; a throw leaves it null, which is the same state
+    // as an application-level key.
+    let auth: Awaited<ReturnType<typeof findApplicationByApiKey>> = null
 
     // 2. Authenticate against the registered applications.
     // Hash-first, with a fallback to the legacy cleartext column — see
     // src/lib/application-auth.ts.
     if (apiKey) {
       try {
-        const auth = await findApplicationByApiKey(apiKey)
+        auth = await findApplicationByApiKey(apiKey)
         application = auth?.application ?? null
       } catch (dbErr) {
         console.warn('[Messaging API] DB lookup by API key failed:', dbErr)
@@ -116,7 +152,10 @@ export async function POST(request: Request) {
       )
     }
 
-    const keyDecision = await checkRateLimit('sms-key', apiKey, { tokens: 60, window: '1 m' })
+    const keyDecision = await checkRateLimit('sms-key', tenantScopedKey(apiKey, null), {
+      tokens: 60,
+      window: '1 m',
+    })
     if (!keyDecision.ok) {
       return NextResponse.json(
         { error: keyDecision.message },
@@ -133,14 +172,72 @@ export async function POST(request: Request) {
     const appId = application.id
     const customSender = from || senderId || undefined
 
+    // ── A tenant key texts only as its own tenant ────────────────────────────
+    //
+    // SMS is not a money path, but an unattributed message is still a problem:
+    // it is billed against the application's quota, and its delivery status is
+    // readable by whoever can name its reference. A tenant key is pinned to its
+    // own tenant here, and the attribution is persisted so the status endpoint
+    // can scope it.
+    const tenantKey = auth?.tenant ?? null
+    const requestedTenantCode = parsed.data.tenantCode?.trim() || null
+    let attributedTenantId: string | null = tenantKey?.id ?? null
+
+    if (tenantKey) {
+      if (requestedTenantCode && requestedTenantCode !== tenantKey.code) {
+        return NextResponse.json(
+          {
+            error:
+              `This API key belongs to tenant "${tenantKey.code}" and cannot send ` +
+              `SMS as "${requestedTenantCode}".`,
+            code: 'TENANT_KEY_SCOPE_MISMATCH',
+            keyTenant: tenantKey.code,
+            requestedTenant: requestedTenantCode,
+          },
+          { status: 409 }
+        )
+      }
+    } else if (requestedTenantCode) {
+      // An application-level key may name a tenant, but only one that belongs
+      // to this application — otherwise a message could be attributed to
+      // somebody else's tenant entirely.
+      const named = await db.tenant.findFirst({
+        where: { applicationId: appId, code: requestedTenantCode },
+        select: { id: true },
+      })
+      if (!named) {
+        return NextResponse.json(
+          {
+            error: `tenantCode "${requestedTenantCode}" is not an active tenant of this application`,
+            code: 'UNKNOWN_TENANT',
+          },
+          { status: 404 }
+        )
+      }
+      attributedTenantId = named.id
+    }
+
     // 5. Create the message record, deduplicated on the caller's key if given.
     // A partner whose request times out cannot tell whether the SMS was sent,
     // so the sane retry is the same request again. Without this, every retry
     // is a second SMS and a second charge.
     const { sms: smsRequest, created } = await smsStore.createOrGet({
-      recipient: to,
+      // The NORMALISED destination, not the caller's spelling of it.
+      //
+      // `destination.normalized` is what the message is actually dialled on, so
+      // it is what the row should record. Storing `to` instead meant the stored
+      // value disagreed with the number that was used, and it broke the retry
+      // guarantee: the idempotency check compares the recipient it finds on the
+      // stored row with the `recipient` passed here, so the SAME number written
+      // as 0772123456 and then as +256772123456 was treated as a different
+      // message and refused with 409 "already used for a different SMS" — a
+      // hard error for a partner doing exactly what the API tells it to do
+      // after a timeout. Verified: +256… and 256… were both refused, while an
+      // identical retry was correctly deduplicated.
+      recipient: normalizeToE164(destination.normalized),
       message,
       applicationCode: appCode,
+      tenantId: attributedTenantId,
       providerCode: 'africastalking', // default provider
       // Placeholder until the provider reports the real charge; overwritten
       // by smsQueue via smsStore.updateProviderCost(). See SMS_COST_PLACEHOLDER.

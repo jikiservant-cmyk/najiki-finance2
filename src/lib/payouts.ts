@@ -41,6 +41,7 @@ import { toMinorUnits, minorUnitsToDecimalString, fromMinorUnits } from './money
 import { fallbackSigningSecretsFromRow, webhookSecretFromRow } from './application-auth'
 import { safeJsonObject, safeJsonStringify } from './json'
 import { buildNotificationHeaders } from './notification-signature'
+import { resolveOutboundSigningSecrets } from './outbound-signing'
 import { safeFetch, validateSafeUrl } from './safe-fetch'
 import { computeNextRetryAt, isExhausted, isPermanentHttpFailure } from './backoff'
 import {
@@ -317,6 +318,44 @@ export async function reversePayoutDebit(input: {
 // Initiation
 // ─────────────────────────────────────────────────────────────────────────────
 
+/**
+ * Record that the hand-off to the provider has STARTED, before it is attempted.
+ *
+ * `pending` with no provider id used to mean two different things: "nothing was
+ * ever sent" and "a send is in flight right now". No part of the system could
+ * tell them apart, and one part *depended* on the distinction:
+ * `handleCancelPayout` treats `status='pending' AND provider_payout_id IS NULL`
+ * as proof that the provider was never called, and refunds the debit on it.
+ *
+ * That proof was false. `processPayout` did not touch the row until the
+ * provider had already answered, so for the whole duration of the call — up to
+ * the 20s timeout, longer under retries — a payout whose money was already on
+ * its way still looked exactly like one that had never been sent. A partner
+ * cancelling in that window was refunded, and when the provider confirmed the
+ * transfer the row was written `success` over a `failed` row whose debit was
+ * already reversed: the member was paid and the tenant was paid back.
+ *
+ * Writing this marker BEFORE `sendPayout` makes the state honest. From here the
+ * row is `processing`, the cancel claim can no longer match it, and the refusal
+ * it gets is the truth — the money may already be moving.
+ *
+ * Only a `pending` row is touched, so a webhook that settled the payout while
+ * credentials were being resolved is never overwritten (`count === 0`).
+ */
+export async function markPayoutInFlight(input: { payoutIntentId: string }): Promise<boolean> {
+  const claimed = await db.payoutIntent.updateMany({
+    where: { id: input.payoutIntentId, status: 'pending' },
+    // `ambiguous` is set HERE, not only after the provider answers. From the
+    // moment the request goes out the outcome genuinely is unknown, and if the
+    // process dies inside `sendPayout` no code ever gets the chance to say so.
+    // Declaring it now means an abandoned claim is found by the machinery that
+    // already exists: the `stuck-ambiguous` critical alert, the dashboard's
+    // ambiguous count, and the idempotency guard that refuses a re-send.
+    data: { status: 'processing', ambiguous: true },
+  })
+  return claimed.count > 0
+}
+
 export interface PayoutProcessResult {
   status: string
   failureReason: string | null
@@ -388,6 +427,35 @@ export async function processPayout(data: {
     throw new Error(`Provider ${providerCode} cannot send money — no payout adapter.`)
   }
 
+  // Everything above only reads. From this call on money may move, so the row
+  // must stop claiming "nothing was ever sent" — see `markPayoutInFlight`.
+  //
+  // The claim is a GATE, not a flag. Between the read at the top of this
+  // function and here, something else may have settled the payout: a partner
+  // cancelled it (refund paid), a provider "failed" webhook landed (refund
+  // paid), or the poller confirmed it. Sending on a stale read in that case
+  // pays the member for a payout whose debit was already returned — the tenant
+  // then holds money it spent. `markPayoutInFlight` only matches a row that is
+  // still `pending`, so a `false` here means the row moved and the send must
+  // not happen. The caller's own state is the answer, not this attempt's.
+  const claimed = await markPayoutInFlight({ payoutIntentId })
+  if (!claimed) {
+    const settled = await db.payoutIntent.findUnique({
+      where: { id: payoutIntentId },
+      select: { status: true, failureReason: true, providerPayoutId: true, ambiguous: true },
+    })
+    console.warn(
+      `[payouts] NOT SENDING ${payout.reference}: its state changed while this attempt was ` +
+        `preparing (now "${settled?.status ?? 'missing'}") — refusing to hand a stale read to the provider`
+    )
+    return {
+      status: settled?.status ?? payout.status,
+      failureReason: settled?.failureReason ?? payout.failureReason ?? null,
+      providerPayoutId: settled?.providerPayoutId ?? payout.providerPayoutId ?? null,
+      ambiguous: settled?.ambiguous ?? payout.ambiguous ?? false,
+    }
+  }
+
   let response
   try {
     response = await providerClient.sendPayout({
@@ -446,26 +514,75 @@ export async function processPayout(data: {
   const isTerminal = response.status === 'success' || response.status === 'failed'
   const ambiguous = Boolean(response.ambiguous) || (response.success && !response.providerPayoutId)
 
-  await db.$transaction([
-    db.payoutIntent.updateMany({
-      where: { id: payoutIntentId, status: { notIn: ['success', 'failed'] } },
-      data: {
-        status: response.status,
-        providerPayoutId: response.providerPayoutId ?? payout.providerPayoutId,
-        failureReason: response.failureReason ?? null,
-        ambiguous,
-        ...(response.status === 'success' ? { completedAt: new Date() } : {}),
-      },
-    }),
-    db.payoutTransaction.create({
+  // ── Write the answer ONLY if this call still owns the row ─────────────────
+  //
+  // The update below is skipped for a row that is already `success` or
+  // `failed`. It used to be the first half of a `$transaction` whose second
+  // half recorded this response, and the recorded row was written regardless of
+  // whether the first half matched anything. So a payout that failed and was
+  // refunded *while this send was in flight* — a provider "failed" webhook
+  // landing in the window — ended up `failed` in the row with the refund paid,
+  // and simultaneously carrying a `PAYOUT_INITIATED … success` transaction row
+  // from the send that lost the race. The audit trail then contradicted itself
+  // about whether the money left, which is the one question it exists to answer.
+  const updated = await db.payoutIntent.updateMany({
+    where: { id: payoutIntentId, status: { notIn: ['success', 'failed'] } },
+    data: {
+      status: response.status,
+      providerPayoutId: response.providerPayoutId ?? payout.providerPayoutId,
+      failureReason: response.failureReason ?? null,
+      ambiguous,
+      ...(response.status === 'success' ? { completedAt: new Date() } : {}),
+    },
+  })
+
+  if (updated.count === 0) {
+    // Somebody settled this payout while the provider was answering (a webhook
+    // or the poller got there first). `settlePayoutSuccess` and
+    // `settlePayoutFailure` already refuse contradictory transitions and record
+    // a `disputed` row for the operator, so the answer is not lost: record what
+    // the provider said as a reconcilable fact rather than overwriting the row.
+    // Did our answer CONTRADICT the settlement that beat us? That is the case
+    // worth a human: the provider says the money moved while the row records a
+    // refund (or the reverse), so it may be in two places at once. Record it as
+    // `disputed`, the status the operator alert counts. An agreeing duplicate —
+    // a redelivered success on a row already `success` — is benign and keeps
+    // its own status.
+    const settledRow = await db.payoutIntent.findUnique({
+      where: { id: payoutIntentId },
+      select: { status: true },
+    })
+    const contradicts = Boolean(settledRow?.status) && settledRow!.status !== response.status
+
+    await db.payoutTransaction.create({
       data: {
         payoutIntentId,
-        status: response.status,
+        status: contradicts ? 'disputed' : response.status,
         rawProviderResponse: safeJsonStringify(response),
-        note: `PAYOUT_INITIATED | provider=${providerCode} ambiguous=${ambiguous}`,
+        note: contradicts
+          ? `PAYOUT_INITIATED_RACED_SETTLEMENT | provider=${providerCode} answered "${response.status}" but the ` +
+            `payout had already been settled "${settledRow!.status}" — row NOT overwritten, money may have ` +
+            'moved twice, reconcile by reference'
+          : `PAYOUT_INITIATED_RACED_SETTLEMENT | provider=${providerCode} answered "${response.status}" and the ` +
+            'payout was settled the same way elsewhere — row NOT overwritten',
       },
-    }),
-  ])
+    })
+    return {
+      status: response.status,
+      failureReason: response.failureReason ?? null,
+      providerPayoutId: response.providerPayoutId ?? null,
+      ambiguous,
+    }
+  }
+
+  await db.payoutTransaction.create({
+    data: {
+      payoutIntentId,
+      status: response.status,
+      rawProviderResponse: safeJsonStringify(response),
+      note: `PAYOUT_INITIATED | provider=${providerCode} ambiguous=${ambiguous}`,
+    },
+  })
 
   if (response.status === 'failed' && !ambiguous) {
     await settlePayoutFailure({ payoutIntentId, reason: response.failureReason || 'Provider rejected the payout' })
@@ -562,21 +679,49 @@ export async function settlePayoutFailure(input: {
     },
   })
 
-  const reversal = await reversePayoutDebit({
-    payoutIntentId: payout.id,
-    currency: payout.currency,
-    amountMinor,
-    reason: input.reason,
-  })
+  // ── Refund ONLY if this call is the one that moved the row ────────────────
+  //
+  // The check at the top of this function reads `payout.status`, and a read is
+  // not a lock. If a success commits between that read and here, the updateMany
+  // above correctly does nothing (`notIn: ['success']`) — but the refund used
+  // to run anyway, because reversal was never gated on it. The tenant was then
+  // credited for a payout the provider had actually made: they held the money
+  // and the member received it.
+  //
+  // `updated.count === 0` means the row was not in a state this call may fail
+  // (it is already `success`, or another process settled it first). In that
+  // case there is nothing to reverse, and reversing on a guess is precisely the
+  // double-payout this function exists to prevent.
+  //
+  // `reversePayoutDebit` keeps its own idempotency key, so a genuine retry that
+  // does win the transition still cannot double-credit.
+  const reversal =
+    updated.count > 0
+      ? await reversePayoutDebit({
+          payoutIntentId: payout.id,
+          currency: payout.currency,
+          amountMinor,
+          reason: input.reason,
+        })
+      : { credited: false, walletId: null as string | null }
 
   if (updated.count > 0) {
+    // If this payout was `ambiguous`, the provider had already been called and
+    // may or may not have sent the money. The update above clears that flag, so
+    // without recording it here the fact that this refund was a GUESS is
+    // deleted by the very write that acts on the guess — leaving a row that
+    // reads as a certain failure. If the provider later confirms it paid, the
+    // late success finds nothing to warn anyone about.
+    const wasAmbiguous = payout.ambiguous === true
     await db.payoutTransaction.create({
       data: {
         payoutIntentId: payout.id,
-        status: 'failed',
+        status: wasAmbiguous ? 'disputed' : 'failed',
         rawProviderResponse: safeJsonStringify({ reason: input.reason, providerStatus: input.providerStatus }),
         note: reversal.credited
-          ? `PAYOUT_FAILED | debit reversed (${minorUnitsToDecimalString(amountMinor, payout.currency)} ${payout.currency} returned to wallet)`
+          ? wasAmbiguous
+            ? `PAYOUT_FAILED_AMBIGUOUS | refunded ${minorUnitsToDecimalString(amountMinor, payout.currency)} ${payout.currency} back to the wallet on an UNKNOWN provider outcome — the provider may also have paid. Reconcile before trusting this balance.`
+            : `PAYOUT_FAILED | debit reversed (${minorUnitsToDecimalString(amountMinor, payout.currency)} ${payout.currency} returned to wallet)`
           : 'PAYOUT_FAILED | no debit to reverse',
       },
     })
@@ -768,7 +913,12 @@ export async function deliverQueuedPayoutNotification(row: {
   url: string
   payload: string
   applicationId: string
-}, opts: { fallbackSecret?: string | null; fallbackSecrets?: string[] } = {}): Promise<{
+}, opts: {
+  fallbackSecret?: string | null
+  fallbackSecrets?: string[]
+  /** The payout's tenant, so its own signing secret is used when it has one. */
+  tenant?: { id?: string; code?: string; webhookSecretEncrypted?: string | null } | null
+} = {}): Promise<{
   success: boolean
   error?: string
   statusCode?: number
@@ -794,10 +944,43 @@ export async function deliverQueuedPayoutNotification(row: {
     return { success: false, error: `Unsafe webhook URL: ${urlErr?.message}`, statusCode: 0 }
   }
 
-  const primarySecret = application ? webhookSecretFromRow(application) : null
-  const extraFallbacks = [...(opts.fallbackSecrets ?? []), ...fallbackSigningSecretsFromRow(application)]
+  // Tenant-scoped signing first. `opts.tenant` is the payout's tenant when the
+  // caller already holds it; a tenant with its own secret signs with that key
+  // and nothing else, so the application-wide secret cannot verify it. Falls
+  // back (loudly, via the returned warnings) to the application secret for the
+  // tenants that have not been given one yet.
+  const signing = resolveOutboundSigningSecrets({
+    tenant: (opts as { tenant?: { id?: string; code?: string; webhookSecretEncrypted?: string | null } | null }).tenant ?? null,
+    application: application ?? null,
+  })
+  for (const warning of signing.warnings) console.warn(warning)
+
+  const primarySecret = signing.primary
+  const extraFallbacks =
+    signing.source === 'tenant'
+      ? [...(opts.fallbackSecrets ?? [])]
+      : [
+          ...(opts.fallbackSecrets ?? []),
+          ...signing.fallbacks,
+          ...fallbackSigningSecretsFromRow(application),
+        ]
 
   const sendOnce = async (secret: string | null | undefined) => {
+    // Same rule as the collection path in `payments.ts`: a null secret makes
+    // `buildNotificationHeaders` omit the signature headers, and the request
+    // would reach the partner as an unsigned body that they can only answer
+    // with 401 — which we then record as a permanent rejection caused by us.
+    // Refuse locally instead, with a status of 0 ("nothing was attempted").
+    if (!secret || !String(secret).trim()) {
+      return {
+        ok: false,
+        status: 0,
+        bodyText:
+          'Refusing to send an unsigned payout notification: no usable signing secret for this application. ' +
+          'Rotate the webhook secret in Setup, or check APP_ENCRYPTION_KEY if a secret is stored but cannot be decrypted.',
+      }
+    }
+
     const headers = buildNotificationHeaders(secret, row.payload)
     const res = await safeFetch(effectiveUrl, {
       method: 'POST',
@@ -814,7 +997,12 @@ export async function deliverQueuedPayoutNotification(row: {
 
     if (!attempt.ok && (attempt.status === 401 || attempt.status === 403)) {
       const tried = new Set<string>(primarySecret ? [primarySecret] : [])
-      const candidates = [opts.fallbackSecret, ...extraFallbacks].filter(
+      // A tenant that has its own secret gets exactly one candidate: itself.
+      // `opts.fallbackSecret` is the application API key — shared by every
+      // tenant — so accepting it here would let a payout the tenant key could
+      // not satisfy be satisfied by the credential all its siblings hold.
+      const sharedCandidates = signing.source === 'tenant' ? [] : [opts.fallbackSecret]
+      const candidates = [...sharedCandidates, ...extraFallbacks].filter(
         (s): s is string => typeof s === 'string' && s.trim().length > 0 && !tried.has(s)
       )
       for (const candidate of candidates) {
@@ -925,7 +1113,6 @@ async function enqueuePayoutNotificationUnsafe(data: {
     },
   })
 
-  const primarySecret = webhookSecretFromRow(payout.application)
   const fallbackSecret = payout.application.apiKey ?? null
   const fallbackSecrets = fallbackSigningSecretsFromRow(payout.application)
 
@@ -937,7 +1124,10 @@ async function enqueuePayoutNotificationUnsafe(data: {
         payload: payloadString,
         applicationId: payout.applicationId,
       },
-      { fallbackSecret, fallbackSecrets }
+      // The payout's tenant travels with the delivery so its own signing
+      // secret is the one that signs. This is the call site that knows it;
+      // the cron retry path re-resolves from the notification row.
+      { fallbackSecret, fallbackSecrets, tenant: payout.tenant ?? null }
     )
 
     if (outcome.success) {

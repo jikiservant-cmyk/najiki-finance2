@@ -132,6 +132,7 @@ function loadHandler(
     [srcPath('lib/rate-limit.ts')]: {
       checkRateLimit: async () => ({ ok: true }),
       clientIdentifier: () => '127.0.0.1',
+      tenantScopedKey: (key: string, tenant?: string | null) => `test_${tenant ?? 'app'}_${key.length}`,
     },
     [srcPath('lib/providers/index.ts')]: {
       getPaymentProvider: () => ({
@@ -611,7 +612,7 @@ test('preflight: the status path advertises DELETE, so a browser can cancel', as
       fundingStatusFromMetadata: () => 'backed',
     },
     '@/lib/application-auth': { findApplicationByApiKey: async () => null },
-    '@/lib/rate-limit': { checkRateLimit: async () => ({ ok: true }), clientIdentifier: () => 'ip' },
+    '@/lib/rate-limit': { checkRateLimit: async () => ({ ok: true }), clientIdentifier: () => 'ip', tenantScopedKey: (key: string, tenant?: string | null) => `test_${tenant ?? 'app'}_${key.length}` },
   })
 
   const previous = process.env.NODE_ENV
@@ -790,6 +791,7 @@ test('audit: a failing recorder never changes the caller response', async () => 
     [srcPath('lib/rate-limit.ts')]: {
       checkRateLimit: async () => ({ ok: true }),
       clientIdentifier: () => '127.0.0.1',
+      tenantScopedKey: (key: string, tenant?: string | null) => `test_${tenant ?? 'app'}_${key.length}`,
     },
     [srcPath('lib/providers/index.ts')]: {
       getPaymentProvider: () => ({ async sendPayout() { return { success: true, status: 'processing', providerPayoutId: 'LP_X' } } }),

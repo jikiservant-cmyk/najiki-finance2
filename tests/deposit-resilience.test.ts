@@ -599,6 +599,14 @@ test('enqueueWebhookNotification delivers synchronously with exact HMAC, retries
     './constants': { isPlatformFeeType, resolvePartnerWebhookUrl, appRequiresTenantCredentials: () => false },
     './money': { toMinorUnits: (a: number) => BigInt(a) },
     './application-auth': { webhookSecretFromRow: () => 'primary_whsec_unused_by_partner_env' },
+    './outbound-signing': {
+      resolveOutboundSigningSecrets: () => ({
+        primary: 'primary_whsec_unused_by_partner_env',
+        fallbacks: [],
+        source: 'application',
+        warnings: [],
+      }),
+    },
     './json': { safeJsonObject: (v: any) => v || {} },
     '@upstash/qstash': {
       Client: class FakeQStash {

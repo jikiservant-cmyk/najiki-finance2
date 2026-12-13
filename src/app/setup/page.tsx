@@ -9,7 +9,7 @@ import { Switch } from '@/components/ui/switch'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { Textarea } from '@/components/ui/textarea'
 import { PageShell } from '@/components/app/page-shell'
-import { Alert, AlertDescription } from '@/components/ui/alert'
+import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { 
   Copy, 
   Eye, 
@@ -95,6 +95,9 @@ interface Tenant {
   name: string
   defaultProviderId: string | null
   isActive: boolean
+  /** Last four characters of this tenant's own Na'jiki key; null when it has none. */
+  apiKeyHint?: string | null
+  apiKeyRotatedAt?: string | null
   createdAt: string
   updatedAt: string
 }
@@ -197,6 +200,9 @@ export default function SetupPage() {
   const [editAppIsActive, setEditAppIsActive] = useState(true)
   const [revealedSecrets, setRevealedSecrets] = useState<Record<string, string>>({})
   const [revealingId, setRevealingId] = useState<string | null>(null)
+  const [rotatingTenantId, setRotatingTenantId] = useState<string | null>(null)
+  /** A key that was just issued; shown once because it is never persisted in plaintext. */
+  const [issuedTenantKey, setIssuedTenantKey] = useState<{ tenantCode: string; apiKey: string } | null>(null)
   // Results of real test deliveries, keyed `${appId}:${mode}`. They are the
   // only evidence that the partner accepts a signature made with OUR secret,
   // so they stay on screen until the page is reloaded.
@@ -778,6 +784,52 @@ export default function SetupPage() {
     setShowConfigApiKey(false)
   }
 
+  /**
+   * Issue (or re-issue) this tenant's own Na'jiki API key.
+   *
+   * The plaintext is shown exactly once, here, and is not recoverable — the
+   * server stores only its SHA-256. Confirming before the call is deliberate:
+   * rotating silently breaks the SACCO's integration until they install the new
+   * key, and there is no way to read the old one back out.
+   */
+  async function handleRotateTenantKey(tenant: Tenant) {
+    const verb = tenant.apiKeyHint ? 'Replace' : 'Issue'
+    const ok = window.confirm(
+      `${verb} the Na'jiki API key for ${tenant.name} (${tenant.code})?\n\n` +
+        'The new key is shown once and cannot be recovered. Any integration ' +
+        'currently using an older key for this tenant stops working immediately.'
+    )
+    if (!ok) return
+
+    setRotatingTenantId(tenant.id)
+    try {
+      const res = await fetch('/api/setup', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          type: 'rotateTenantKey',
+          data: { id: tenant.id, applicationId: tenant.applicationId },
+        }),
+      })
+      const payload = await res.json()
+      if (!res.ok) {
+        setStatusMessage({ type: 'error', text: payload.error || 'Could not issue the key' })
+        return
+      }
+
+      setStatusMessage({
+        type: 'success',
+        text: `Na'jiki key issued for ${tenant.name}. Copy it now — it cannot be shown again.`,
+      })
+      setIssuedTenantKey({ tenantCode: tenant.code, apiKey: payload.apiKey })
+      await fetchData()
+    } catch {
+      setStatusMessage({ type: 'error', text: 'Could not issue the key' })
+    } finally {
+      setRotatingTenantId(null)
+    }
+  }
+
   function openConfigForTenant(tenantId: string, defaultProviderId?: string | null) {
     resetConfigForm()
     setConfigTenantId(tenantId)
@@ -870,6 +922,38 @@ export default function SetupPage() {
         </Button>
       }
     >
+
+      {/* A newly issued per-tenant key. Shown once and only once: the server
+          stores a hash, so this is the single moment the plaintext exists on the
+          client. Dismissing it is the only way to hide it. */}
+      {issuedTenantKey && (
+        <Alert className="mb-6 border-primary/50 bg-primary/5">
+          <Key className="w-4 h-4 text-primary" />
+          <AlertTitle className="flex items-center justify-between">
+            <span>Na&apos;jiki API key for {issuedTenantKey.tenantCode}</span>
+            <Button
+              size="sm"
+              variant="ghost"
+              className="h-6 text-xs"
+              onClick={() => setIssuedTenantKey(null)}
+            >
+              Dismiss
+            </Button>
+          </AlertTitle>
+          <AlertDescription className="space-y-2">
+            <p className="text-xs">
+              Copy this now. It is not stored in readable form and cannot be shown again.
+            </p>
+            <code className="block select-all break-all rounded bg-background/80 border p-2 font-mono text-xs">
+              {issuedTenantKey.apiKey}
+            </code>
+            <p className="text-xs text-muted-foreground">
+              This key acts for <strong>{issuedTenantKey.tenantCode} only</strong>. It cannot
+              withdraw from, deposit to, or read any other tenant.
+            </p>
+          </AlertDescription>
+        </Alert>
+      )}
 
       {statusMessage && (
         <Alert
@@ -1634,15 +1718,31 @@ export default function SetupPage() {
                                   ID: <code className="select-all">{tenant.id}</code>
                                 </p>
                               </div>
-                              <span
-                                className={`text-[10px] px-2 py-0.5 rounded font-medium ${
-                                  hasCustomConfig
-                                    ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300'
-                                    : 'bg-amber-100 text-amber-800 dark:bg-amber-950 dark:text-amber-300'
-                                }`}
-                              >
-                                {hasCustomConfig ? 'Custom Keys Active' : 'Fallback Keys'}
-                              </span>
+                              <div className="flex items-center gap-1.5">
+                                <span
+                                  className={`text-[10px] px-2 py-0.5 rounded font-medium ${
+                                    tenant.apiKeyHint
+                                      ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300'
+                                      : 'bg-amber-100 text-amber-800 dark:bg-amber-950 dark:text-amber-300'
+                                  }`}
+                                  title={
+                                    tenant.apiKeyHint
+                                      ? `Own Na'jiki key ends ${tenant.apiKeyHint}`
+                                      : 'No own Na\'jiki key — shares the application key'
+                                  }
+                                >
+                                  {tenant.apiKeyHint ? `Own key …${tenant.apiKeyHint}` : 'Shared app key'}
+                                </span>
+                                <span
+                                  className={`text-[10px] px-2 py-0.5 rounded font-medium ${
+                                    hasCustomConfig
+                                      ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300'
+                                      : 'bg-amber-100 text-amber-800 dark:bg-amber-950 dark:text-amber-300'
+                                  }`}
+                                >
+                                  {hasCustomConfig ? 'Custom Keys Active' : 'Fallback Keys'}
+                                </span>
+                              </div>
                             </div>
 
                             <div className="flex items-center justify-between pt-2 border-t text-xs">
@@ -1650,14 +1750,30 @@ export default function SetupPage() {
                                 Default Provider:{' '}
                                 {providers.find((p) => p.id === tenant.defaultProviderId)?.name || 'Default'}
                               </span>
-                              <Button
-                                size="sm"
-                                variant="outline"
-                                className="h-7 text-xs gap-1"
-                                onClick={() => openConfigForTenant(tenant.id, tenant.defaultProviderId)}
-                              >
-                                <Key className="w-3 h-3 text-primary" /> Configure Provider Keys
-                              </Button>
+                              <div className="flex items-center gap-2">
+                                <Button
+                                  size="sm"
+                                  variant="outline"
+                                  className="h-7 text-xs gap-1"
+                                  disabled={rotatingTenantId === tenant.id}
+                                  onClick={() => handleRotateTenantKey(tenant)}
+                                >
+                                  <Key className="w-3 h-3 text-primary" />
+                                  {rotatingTenantId === tenant.id
+                                    ? 'Issuing…'
+                                    : tenant.apiKeyHint
+                                      ? 'Rotate Na\'jiki Key'
+                                      : 'Issue Na\'jiki Key'}
+                                </Button>
+                                <Button
+                                  size="sm"
+                                  variant="outline"
+                                  className="h-7 text-xs gap-1"
+                                  onClick={() => openConfigForTenant(tenant.id, tenant.defaultProviderId)}
+                                >
+                                  Configure Provider Keys
+                                </Button>
+                              </div>
                             </div>
                           </CardContent>
                         </Card>

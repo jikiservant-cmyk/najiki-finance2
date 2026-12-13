@@ -1,0 +1,14 @@
+{
+  "_comment": "Migrations the live Supabase database reports as applied, with the SHA-256 of the migration file as Prisma recorded it. Regenerate after running `prisma migrate deploy`: query _prisma_migrations and copy checksum for each finished row.",
+  "0_init": "8e30b566e3d64cb309b034b444d371dba9da0b734c02c805bd9a10253bd9aae2",
+  "20261017_sms_notification_delivery": "634b735e3614bf361157e8736f39a6e3499ce6245717ee70700f0ebc8b1878c2",
+  "20261017_sms_report_reconciliation": "0e7f4eb2bbc1728e65097b88f25bd695f67bd78058dbc5f6d6822c26d34e06f0",
+  "20261201_payouts": "35f0ed37fab6b6daa07b3e9ca02b2815eec40ef41950cd9d8e2d4dd7f4da896e",
+  "20261201_ensure_wallet_fk": "9eeb3568812377317bd3eb3ba01e9990e432bf46ad85cdfb57650cb1d5468986",
+  "20261201_payout_rejections": "1072f0197432ae4000f85fcefebbf596fedb751762e3ddbfef17a7fcbf45c223",
+  "20261208_sms_tenant_scope": "6c7ea3e2d682a5103909ddfad1c0e39ee678007731b431028c2e23eda4a3deef",
+  "20261208_tenant_api_keys": "ee23982495113bccb5f7fbe1721fb58f3c081f59eb4ffbcb6e796374fcb703fd",
+  "20261213_tenant_webhook_secret": "7fa5725d18c745052bc61c74efbb988e16d8a99589b997310921594b01eb8a3b",
+  "20261213_money_idempotency_tenant": "e32c6ac6bdd06f1d23061f956cbad34780c15b3ffb47bb7ce95b6826d8960b08",
+  "20261213_sms_idempotency_tenant": "362e0c12ea4d562d152df82e11eaaa311f2dbfa9295be57912dac8f1e026a803"
+}

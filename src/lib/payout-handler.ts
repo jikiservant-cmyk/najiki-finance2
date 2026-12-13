@@ -23,7 +23,7 @@ import { randomBytes } from 'crypto'
 import { db } from '@/lib/db'
 import { getPaymentProvider, getPayoutProviders, isPayoutCapable, providerDisplayName } from '@/lib/providers'
 import { CreatePayoutRequestSchema } from '@/lib/schemas'
-import { checkRateLimit, clientIdentifier } from '@/lib/rate-limit'
+import { checkRateLimit, clientIdentifier, tenantScopedKey } from '@/lib/rate-limit'
 import { findApplicationByApiKey } from '@/lib/application-auth'
 import { resolveTenantOrPlatformCredentials } from '@/lib/tenant-credentials'
 import { appRequiresTenantCredentials } from '@/lib/constants'
@@ -58,8 +58,12 @@ import { paymentCorsHeaders } from '@/lib/payment-intent-handler'
 function generatePayoutReference(appCode: string): string {
   const time = Date.now().toString(16).slice(-8).toUpperCase()
   const rand = randomBytes(5).toString('hex').toUpperCase()
-  // LivePay caps a reference at 30 characters; keep the whole thing inside it.
-  return `${appCode.slice(0, 6).toUpperCase()}-OUT-${time}-${rand}`.slice(0, 30)
+  // LivePay caps a reference at 30 characters. The parts below add up to at most
+  // 30 — appCode is capped at 6, then "-OUT-" (5) + 8-hex time + "-" (1) + 10-hex
+  // random — so there is deliberately no trailing slice: a truncation here would
+  // silently clip the random suffix and collide references. If any part below
+  // grows, this sum must be re-checked, not patched with a slice.
+  return `${appCode.slice(0, 6).toUpperCase()}-OUT-${time}-${rand}`
 }
 
 /**
@@ -125,7 +129,20 @@ export async function handleCreatePayout(request: Request) {
 
     // A partner that can create deposits but is compromised must not be able to
     // drain wallets at deposit speed. 10/min per key is generous for payouts.
-    const keyDecision = await checkRateLimit('payouts-key', apiKey, { tokens: 10, window: '1 m', timeoutMs: 3000 })
+    //
+    // The identifier is a hash, never the credential: `checkRateLimit` builds
+    // `name:identifier` and hands it to Upstash as the Redis key, so passing the
+    // raw key wrote a live API key into the Redis keyspace.
+    //
+    // Tenancy is not applied here because the body has not been read yet — the
+    // limiter deliberately runs before the parse so a bad key cannot force an
+    // allocation. A per-tenant bucket therefore comes from the authenticated
+    // identity, added below once `findApplicationByApiKey` has resolved it.
+    const keyDecision = await checkRateLimit(
+      'payouts-key',
+      tenantScopedKey(apiKey, null),
+      { tokens: 10, window: '1 m', timeoutMs: 3000 }
+    )
     if (!keyDecision.ok) return rateLimitResponse(keyDecision)
 
     // ── Body read with a cap applied DURING the read ─────────────────────────
@@ -159,67 +176,19 @@ export async function handleCreatePayout(request: Request) {
       )
     }
 
-    // ── 4. Idempotency, scoped to the application ────────────────────────────
-    const existing = await db.payoutIntent.findFirst({
-      where: { applicationId: application.id, idempotencyKey: validatedBody.idempotencyKey },
-    })
-    if (existing) {
-      // ── Ambiguous and failed rows are TERMINAL for this key ────────────────
-      //
-      // Returning `duplicate: true` with a `failed` status reads to a partner as
-      // "that attempt failed, so this key is spent and I may retry with a new
-      // one" — and a new key sends the money a second time. The safe contract is
-      // stricter:
-      //
-      //   • `failed`    — the debit was reversed, so the partner must use a NEW
-      //                   key to genuinely try again; a silent `duplicate` would
-      //                   hide that the first attempt did nothing.
-      //   • `ambiguous` — money MAY have moved. This key must never produce a
-      //                   second send under any circumstances.
-      //
-      // Both are refused with an explicit code so the partner cannot mistake a
-      // replay for a fresh attempt.
-      const isTerminal = existing.status === 'success' || existing.status === 'failed'
-      if (existing.ambiguous && !isTerminal) {
-        return NextResponse.json(
-          {
-            error:
-              'This withdrawal is already in flight with an unconfirmed outcome. It is being ' +
-              'reconciled automatically — polling this key is safe, sending it again is not.',
-            code: 'PAYOUT_IDEMPOTENCY_AMBIGUOUS',
-            payoutId: existing.id,
-            reference: existing.reference,
-            status: existing.status,
-            ambiguous: true,
-            duplicate: true,
-          },
-          { status: 409 }
-        )
-      }
-      if (existing.status === 'failed') {
-        return NextResponse.json(
-          {
-            error:
-              'This withdrawal ended as failed and its debit was reversed. A retry needs a new ' +
-              'idempotencyKey, so the two attempts stay distinguishable in the ledger.',
-            code: 'PAYOUT_IDEMPOTENCY_SPENT',
-            payoutId: existing.id,
-            reference: existing.reference,
-            status: 'failed',
-            failureReason: existing.failureReason ?? null,
-            duplicate: true,
-          },
-          { status: 409 }
-        )
-      }
-      return NextResponse.json({
-        payoutId: existing.id,
-        reference: existing.reference,
-        status: existing.status,
-        amount: Number(existing.amount),
-        currency: existing.currency,
-        duplicate: true,
-      })
+    // A tenant key gets its own quota on top of the application-wide one, so one
+    // SACCO cannot exhaust a sibling's allowance now that both may share a key.
+    // Checked here because only now is the tenant known; a caller over its
+    // tenant bucket has already passed the application check above, so the
+    // tighter of the two applies.
+    const keyTenant = auth?.tenant ?? null
+    if (keyTenant) {
+      const tenantDecision = await checkRateLimit(
+        'payouts-tenant-key',
+        tenantScopedKey(apiKey, keyTenant.code),
+        { tokens: 10, window: '1 m', timeoutMs: 3000 }
+      )
+      if (!tenantDecision.ok) return rateLimitResponse(tenantDecision)
     }
 
     // ── Destination number ───────────────────────────────────────────────────
@@ -318,6 +287,128 @@ export async function handleCreatePayout(request: Request) {
     const tenant =
       tenants.find((t) => t.code === tenantResolution.tenantCode) ??
       tenants.find((t) => t.code.toLowerCase() === tenantResolution.tenantCode.toLowerCase())!
+
+    // ── A tenant key spends only its own tenant ─────────────────────────────
+    //
+    // `resolvePayoutTenant` accepts any tenantCode belonging to the application,
+    // because an application-level key legitimately acts for all of them. A
+    // per-tenant key does not: it is authority over exactly one SACCO's money,
+    // and honouring a `tenantCode` outside that scope would let kun-sac drain
+    // lun-sac simply by naming it. This is the whole point of issuing the key,
+    // so the mismatch is refused before the debit — same position, same
+    // evidence, as the platform-credentials refusal above.
+    //
+    // `auth` is captured in a local because `application` being non-null does
+    // not narrow the original binding for the compiler.
+    const tenantKey = auth?.tenant ?? null
+    if (tenantKey && tenantKey.id !== tenant.id) {
+      console.error(
+        `[payouts] REFUSED cross-tenant payout keyScope=tenant ` +
+          `keyTenant="${tenantKey.code}" requestedTenant="${tenant.code}" ` +
+          `app="${application.code}"`
+      )
+      const detail =
+        `This API key belongs to tenant "${tenantKey.code}" and cannot ` +
+        `withdraw from "${tenant.code}". A per-tenant key acts for its own ` +
+        'tenant only.'
+      await recordPayoutRejection({
+        applicationId: application.id,
+        tenantId: tenant.id,
+        tenantCode: tenant.code,
+        httpStatus: 409,
+        code: 'PAYOUT_TENANT_KEY_SCOPE_MISMATCH',
+        reason: 'TENANT_KEY_SCOPE_MISMATCH',
+        detail,
+        amount: validatedBody.amount,
+        currency: validatedBody.currency,
+        phoneNumber: validatedBody.phoneNumber,
+        idempotencyKey: validatedBody.idempotencyKey,
+        credentialSource: 'tenant',
+        stage: 'payout-handler:tenant-key-scope',
+      })
+      return NextResponse.json(
+        {
+          error: detail,
+          code: 'TENANT_KEY_SCOPE_MISMATCH',
+          keyTenant: tenantKey.code,
+          requestedTenant: tenant.code,
+        },
+        { status: 409 }
+      )
+    }
+
+    // ── 4. Idempotency, scoped to the TENANT within the application ──────────
+    //
+    // The key is caller-supplied. Scoping only by application made one tenant's
+    // key visible to its siblings: a payout submitted with a key another tenant
+    // had used returned that tenant's existing payout instead of creating this
+    // one, so this tenant's payout silently did not happen and it was handed a
+    // reference it does not own.
+    const existing = await db.payoutIntent.findFirst({
+      where: {
+        applicationId: application.id,
+        tenantId: tenant.id,
+        idempotencyKey: validatedBody.idempotencyKey,
+      },
+    })
+    if (existing) {
+      // ── Ambiguous and failed rows are TERMINAL for this key ────────────────
+      //
+      // Returning `duplicate: true` with a `failed` status reads to a partner as
+      // "that attempt failed, so this key is spent and I may retry with a new
+      // one" — and a new key sends the money a second time. The safe contract is
+      // stricter:
+      //
+      //   • `failed`    — the debit was reversed, so the partner must use a NEW
+      //                   key to genuinely try again; a silent `duplicate` would
+      //                   hide that the first attempt did nothing.
+      //   • `ambiguous` — money MAY have moved. This key must never produce a
+      //                   second send under any circumstances.
+      //
+      // Both are refused with an explicit code so the partner cannot mistake a
+      // replay for a fresh attempt.
+      const isTerminal = existing.status === 'success' || existing.status === 'failed'
+      if (existing.ambiguous && !isTerminal) {
+        return NextResponse.json(
+          {
+            error:
+              'This withdrawal is already in flight with an unconfirmed outcome. It is being ' +
+              'reconciled automatically — polling this key is safe, sending it again is not.',
+            code: 'PAYOUT_IDEMPOTENCY_AMBIGUOUS',
+            payoutId: existing.id,
+            reference: existing.reference,
+            status: existing.status,
+            ambiguous: true,
+            duplicate: true,
+          },
+          { status: 409 }
+        )
+      }
+      if (existing.status === 'failed') {
+        return NextResponse.json(
+          {
+            error:
+              'This withdrawal ended as failed and its debit was reversed. A retry needs a new ' +
+              'idempotencyKey, so the two attempts stay distinguishable in the ledger.',
+            code: 'PAYOUT_IDEMPOTENCY_SPENT',
+            payoutId: existing.id,
+            reference: existing.reference,
+            status: 'failed',
+            failureReason: existing.failureReason ?? null,
+            duplicate: true,
+          },
+          { status: 409 }
+        )
+      }
+      return NextResponse.json({
+        payoutId: existing.id,
+        reference: existing.reference,
+        status: existing.status,
+        amount: Number(existing.amount),
+        currency: existing.currency,
+        duplicate: true,
+      })
+    }
 
     // The tenant's own provider preference wins when the caller did not name one.
     if (tenant.defaultProviderId && !requestedProvider) {
@@ -473,8 +564,16 @@ export async function handleCreatePayout(request: Request) {
       })
     } catch (e: any) {
       if (e?.code === 'P2002') {
+        // Scoped by tenant for the same reason as the lookup above: the key is
+        // caller-supplied, so an application-wide lookup would hand this caller
+        // a sibling tenant's payout — id, reference, amount and status — after a
+        // concurrent insert race.
         const raced = await db.payoutIntent.findFirst({
-          where: { applicationId: application.id, idempotencyKey: validatedBody.idempotencyKey },
+          where: {
+            applicationId: application.id,
+            tenantId: tenant.id,
+            idempotencyKey: validatedBody.idempotencyKey,
+          },
         })
         if (raced) {
           return NextResponse.json({
@@ -669,9 +768,29 @@ export async function handleListPayouts(request: Request) {
     const tenantCode = url.searchParams.get('tenantCode')
     const limit = Math.min(Math.max(Number(url.searchParams.get('limit') || 50), 1), 200)
 
+    // A per-tenant key sees its own rows and nothing else. The filter is forced
+    // rather than defaulted: without it, omitting `tenantCode` would list the
+    // whole application — every sibling tenant's amounts and destinations.
+    // A caller that names a different tenant gets an empty list here and is
+    // handled explicitly below, so the response says why rather than looking
+    // like the tenant has no payouts.
+    const tenantScope = auth.tenant ?? null
+    if (tenantScope && tenantCode && tenantCode !== tenantScope.code) {
+      return NextResponse.json(
+        {
+          error:
+            `This API key belongs to tenant "${tenantScope.code}" and cannot list ` +
+            `payouts for "${tenantCode}".`,
+          code: 'TENANT_KEY_SCOPE_MISMATCH',
+        },
+        { status: 409 }
+      )
+    }
+
     const rows = await db.payoutIntent.findMany({
       where: {
         applicationId: auth.application.id,
+        ...(tenantScope ? { tenantId: tenantScope.id } : {}),
         ...(status ? { status } : {}),
         ...(tenantCode ? { tenant: { code: tenantCode } } : {}),
       },
@@ -731,6 +850,25 @@ export async function handleCancelPayout(request: Request, reference: string) {
     if (!payout || payout.applicationId !== auth.application.id) {
       return NextResponse.json({ error: 'Payout not found' }, { status: 404 })
     }
+
+    // A per-tenant key acts for its own tenant ONLY — the same rule the create,
+    // list and status paths already enforce. Without it, cancelling is not a
+    // read: a `pending` cancel REFUNDS the debit, so a sibling's key could flip
+    // a competitor's genuine withdrawal to `failed` and return the money to the
+    // wallet it came from. The victim's member is never paid and the row reads
+    // as cancelled.
+    //
+    // 404 rather than 403, matching the status path: a key that does not own a
+    // row should not be able to tell that it exists.
+    const cancelKeyTenant = auth.tenant ?? null
+    if (cancelKeyTenant && payout.tenantId !== cancelKeyTenant.id) {
+      console.error(
+        `[payouts] REFUSED cancel of '${payout.reference}' by tenant key ` +
+          `"${cancelKeyTenant.code}": the payout belongs to tenant ${payout.tenantId ?? '(none)'}`
+      )
+      return NextResponse.json({ error: 'Payout not found' }, { status: 404 })
+    }
+
     if (isTerminalPayoutStatus(payout.status)) {
       return NextResponse.json(
         { error: `Payout is already ${payout.status} and cannot be cancelled.`, status: payout.status },

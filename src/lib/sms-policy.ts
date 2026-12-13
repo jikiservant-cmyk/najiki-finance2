@@ -29,6 +29,10 @@ export const SmsInputSchema = z.object({
   // trailing newline copied out of one used to fail the application-code check
   // with a 403 whose message named neither the value sent nor the one expected.
   applicationCode: z.string().trim().min(1).max(64).optional(),
+  // Which tenant this message is sent for. Optional so existing integrations
+  // are unaffected; required in practice once a tenant key is used, because a
+  // tenant key may only send as itself.
+  tenantCode: z.string().trim().min(1).max(64).optional(),
   senderId: z.string().regex(/^[A-Za-z0-9]{3,11}$/).optional(),
   from: z.string().regex(/^[A-Za-z0-9]{3,11}$/).optional(),
   idempotencyKey: z.string().trim().min(8).max(255).optional(),

@@ -85,6 +85,18 @@ const RotateApplicationSchema = z
   })
 
 /**
+ * Issuing a per-tenant Na'jiki API key.
+ *
+ * `applicationId` is required even though `id` is unique, so a mistyped id can
+ * never rotate a tenant belonging to a different application — the same
+ * defence the payout route uses when it resolves a tenant within its own app.
+ */
+const RotateTenantKeySchema = z.object({
+  id: Id,
+  applicationId: Id,
+})
+
+/**
  * Revealing the outbound signing secret.
  *
  * The API key is hashed and unrecoverable, but the webhook secret has to be
@@ -186,7 +198,24 @@ export async function GET() {
             apiKeyHash: true,
           },
           include: {
-            tenants: true,
+            // Explicit `select` rather than `true`: `tenants: true` would carry
+            // `apiKeyHash` into the response, and an offline attack on a stored
+            // hash is the one thing hashing cannot defend against. The hint is
+            // included because it is the last four characters and not secret.
+            tenants: {
+              select: {
+                id: true,
+                applicationId: true,
+                code: true,
+                name: true,
+                defaultProviderId: true,
+                isActive: true,
+                apiKeyHint: true,
+                apiKeyRotatedAt: true,
+                createdAt: true,
+                updatedAt: true,
+              },
+            },
             paymentTypes: true,
           },
           orderBy: { createdAt: 'desc' },
@@ -293,6 +322,9 @@ export async function GET() {
             })
         ),
       db.tenant.findMany({
+        // Same reasoning as the nested select above: the tenant's own key hash
+        // must never be serialised. The hint travels because it is not secret.
+        omit: { apiKeyHash: true },
         include: {
           application: {
             omit: { apiKey: true, apiKeyHash: true, webhookSecretEncrypted: true },
@@ -583,6 +615,53 @@ export async function POST(request: Request) {
           webhookSecretRotated: rotateWebhookSecret,
           ...(rotateApiKey ? { apiKey: credentials.plaintextApiKey } : {}),
           ...(rotateWebhookSecret ? { webhookSecret: credentials.webhookSecret } : {}),
+        }
+        break
+      }
+
+      case 'rotateTenantKey': {
+        // Per-tenant Na'jiki keys. `sacco` is the only application whose tenants
+        // are separate organisations that each own money, so a shared
+        // application key gives every tenant authority over every other
+        // tenant's wallet. Issuing a key *as a tenant* is how that boundary is
+        // drawn: `findApplicationByApiKey` then resolves `tenant` and
+        // `payout-handler` refuses any `tenantCode` outside it.
+        //
+        // The plaintext is returned exactly once, like every other key here, and
+        // only its hash is stored.
+        const parsed = RotateTenantKeySchema.safeParse(data)
+        if (!parsed.success) return validationError(parsed.error)
+
+        const tenant = await db.tenant.findFirst({
+          where: { id: parsed.data.id, applicationId: parsed.data.applicationId },
+          select: { id: true, code: true },
+        })
+        if (!tenant) {
+          return NextResponse.json(
+            { error: 'Tenant not found for that application' },
+            { status: 404 }
+          )
+        }
+
+        const apiKey = generateApiKey()
+        const updated = await db.tenant.update({
+          where: { id: tenant.id },
+          data: {
+            apiKeyHash: hashApiKey(apiKey),
+            apiKeyHint: apiKeyHint(apiKey),
+            apiKeyRotatedAt: new Date(),
+          },
+          omit: { apiKeyHash: true },
+        })
+
+        console.log(
+          `[setup] Issued per-tenant API key for tenant="${tenant.code}" hint=${apiKeyHint(apiKey)}`
+        )
+
+        result = {
+          ...updated,
+          apiKey,
+          apiKeyRotated: true,
         }
         break
       }

@@ -9,7 +9,7 @@
 
 import { NextResponse } from 'next/server'
 import { db } from '@/lib/db'
-import { checkRateLimit, clientIdentifier } from '@/lib/rate-limit'
+import { checkRateLimit, clientIdentifier, tenantScopedKey } from '@/lib/rate-limit'
 import { findApplicationByApiKey } from '@/lib/application-auth'
 import { safeJsonObject } from '@/lib/json'
 import { fundingStatusFromMetadata, isTerminalPayoutStatus } from '@/lib/payout-policy'
@@ -67,7 +67,7 @@ export async function GET(
         { status: ipDecision.status, headers: ipDecision.retryAfter ? { 'Retry-After': ipDecision.retryAfter } : {} }
       )
     }
-    const keyDecision = await checkRateLimit('get-payout-key', apiKey, { tokens: 60, window: '1 m' })
+    const keyDecision = await checkRateLimit('get-payout-key', tenantScopedKey(apiKey, null), { tokens: 60, window: '1 m' })
     if (!keyDecision.ok) {
       return NextResponse.json(
         { error: keyDecision.message },
@@ -94,6 +94,13 @@ export async function GET(
     // A key from another application gets the same 404 as a missing row: it
     // must not learn that this reference exists.
     if (!payout || payout.applicationId !== auth.application.id) {
+      return NextResponse.json({ error: 'Payout not found' }, { status: 404 })
+    }
+
+    // A per-tenant key is authority over one tenant's money. Reading a sibling
+    // tenant's payout would disclose its amounts and destination numbers, so it
+    // gets the same 404 — a distinct error would confirm the reference exists.
+    if (auth.tenant && payout.tenantId !== auth.tenant.id) {
       return NextResponse.json({ error: 'Payout not found' }, { status: 404 })
     }
 

@@ -24,8 +24,9 @@ import { processPayment } from '@/lib/payments'
 import { resolveTenantOrPlatformCredentials } from '@/lib/tenant-credentials'
 import { resolveTenantForApplication } from '@/lib/tenant-resolution'
 import { isPlatformFeeType, appRequiresTenantCredentials } from '@/lib/constants'
-import { checkRateLimit, clientIdentifier } from '@/lib/rate-limit'
+import { checkRateLimit, clientIdentifier, tenantScopedKey } from '@/lib/rate-limit'
 import { readJsonWithLimit } from '@/lib/request-body'
+import { checkPayoutPhone } from '@/lib/payout-security'
 import { findApplicationByApiKey } from '@/lib/application-auth'
 import { presentPaymentFailure } from '@/lib/payment-errors'
 
@@ -135,7 +136,14 @@ export async function handleCreatePaymentIntent(request: Request) {
       return NextResponse.json({ error: 'Missing or invalid authorization header' }, { status: 401 })
     }
 
-    const keyDecision = await checkRateLimit('payments-key', apiKey, { tokens: 20, window: '1 m', timeoutMs: 3000 })
+    // Hashed, never the credential: `checkRateLimit` builds `name:identifier`
+    // and passes it to Upstash as the Redis key. Tenancy is applied below once
+    // auth resolves — the body has not been read yet here by design.
+    const keyDecision = await checkRateLimit(
+      'payments-key',
+      tenantScopedKey(apiKey, null),
+      { tokens: 20, window: '1 m', timeoutMs: 3000 }
+    )
     if (!keyDecision.ok) return rateLimitResponse(keyDecision)
 
     // Read with the cap applied DURING the read — `request.json()` buffers the
@@ -155,6 +163,29 @@ export async function handleCreatePaymentIntent(request: Request) {
     const normalised = normaliseBody(rawBody)
     const validatedBody = CreatePaymentRequestSchema.parse(normalised)
 
+    // ── The destination must be dialable ──────────────────────────────────────
+    //
+    // The payout path has always run `checkPayoutPhone`; the deposit path relied
+    // on the schema's `min(9).max(15)` alone, which accepts any 9–15 character
+    // string — `123456789012345` is not a Ugandan mobile, and `'; DROP TABLE--`
+    // is not a number at all. Both were persisted to
+    // `payment_intents.phone_number` and passed to the provider.
+    //
+    // Same helper, same reason: a collection is meant for a member's phone.
+    // Deliberately not auto-correcting — a deposit to a number we had to guess
+    // at is one whose money we cannot deliver, and the caller should hear about
+    // it while they can still fix the request.
+    const destination = checkPayoutPhone(validatedBody.phoneNumber)
+    if (!destination.ok) {
+      return NextResponse.json(
+        {
+          error: `Invalid destination number: ${destination.detail}`,
+          code: `PAYMENT_PHONE_${destination.reason}`,
+        },
+        { status: 400 }
+      )
+    }
+
     const auth = await findApplicationByApiKey(apiKey, { code: validatedBody.applicationCode })
     const application = auth?.application ?? null
 
@@ -165,20 +196,19 @@ export async function handleCreatePaymentIntent(request: Request) {
       )
     }
 
-    // 3. Idempotency scoped to application
-    const existingIntent = await db.paymentIntent.findFirst({
-      where: {
-        applicationId: application.id,
-        idempotencyKey: validatedBody.idempotencyKey,
-      },
-    })
-    if (existingIntent) {
-      return NextResponse.json({
-        paymentId: existingIntent.id,
-        reference: existingIntent.reference,
-        status: existingIntent.status,
-      })
+    // A tenant key gets its own deposit quota so one tenant cannot exhaust a
+    // sibling's allowance. Checked after auth because only then is the tenant
+    // known; the application-wide bucket above still applies.
+    const keyTenant = auth?.tenant ?? null
+    if (keyTenant) {
+      const tenantDecision = await checkRateLimit(
+        'payments-tenant-key',
+        tenantScopedKey(apiKey, keyTenant.code),
+        { tokens: 20, window: '1 m', timeoutMs: 3000 }
+      )
+      if (!tenantDecision.ok) return rateLimitResponse(tenantDecision)
     }
+
 
     // Provider selection
     const requestedProviderCode = validatedBody.providerCode?.trim().toLowerCase()
@@ -240,11 +270,73 @@ export async function handleCreatePaymentIntent(request: Request) {
     ])
 
     let tenant = tenantLookup.resolved?.tenant ?? null
+
+    // ── A tenant key collects only for its own tenant ────────────────────────
+    //
+    // A deposit credits a wallet, so honouring a `tenantCode` outside the key's
+    // scope would let kun-sac inflate lun-sac's balance (or its own under a
+    // sibling's name, corrupting the ledger's attribution). Refused before the
+    // intent is created, which is before any money moves.
+    const tenantKeyScope = auth?.tenant ?? null
+    if (tenantKeyScope) {
+      if (tenant && tenant.id !== tenantKeyScope.id) {
+        console.error(
+          `[payments] REFUSED cross-tenant deposit keyScope=tenant ` +
+            `keyTenant="${tenantKeyScope.code}" requestedTenant="${tenant.code}" app="${application.code}"`
+        )
+        return NextResponse.json(
+          {
+            error:
+              `This API key belongs to tenant "${tenantKeyScope.code}" and cannot ` +
+              `collect for "${tenant.code}".`,
+            code: 'TENANT_KEY_SCOPE_MISMATCH',
+            keyTenant: tenantKeyScope.code,
+            requestedTenant: tenant.code,
+          },
+          { status: 409 }
+        )
+      }
+      // No tenant resolved at all: fall back to the key's own tenant rather
+      // than leaving the deposit unattributed.
+      if (!tenant) {
+        tenant =
+          tenantLookup.tenants.find((t) => t.id === tenantKeyScope.id) ?? null
+      }
+    }
+
     if (tenant && tenantLookup.resolved && tenantLookup.resolved.matchedBy !== 'exact-code') {
       console.warn(
         `[payments] Resolved tenant "${tenant.code}" (matchedBy=${tenantLookup.resolved.matchedBy}) for requested tenantCode="${validatedBody.tenantCode ?? ''}"`
       )
     }
+
+    // ── Idempotency, now that the tenant is known ──────────────────────────
+    //
+    // This check used to sit before tenant resolution and was scoped only by
+    // application. `idempotencyKey` is caller-supplied, so tenant B could
+    // present a key tenant A had used and receive A's
+    // `{ paymentId, reference, status }` — a cross-tenant disclosure of the
+    // ledger's identifiers — while B's own genuine deposit was never created.
+    //
+    // It cannot move earlier: scoping by tenant requires the tenant. The tenant
+    // guards above have already run, so by here the row we may replay is one
+    // this caller is entitled to see. `tenant` is nullable, and a tenant-less
+    // deposit dedupes only against other tenant-less deposits.
+    const existingIntent = await db.paymentIntent.findFirst({
+      where: {
+        applicationId: application.id,
+        tenantId: tenant?.id ?? null,
+        idempotencyKey: validatedBody.idempotencyKey,
+      },
+    })
+    if (existingIntent) {
+      return NextResponse.json({
+        paymentId: existingIntent.id,
+        reference: existingIntent.reference,
+        status: existingIntent.status,
+      })
+    }
+
 
     let paymentType = fetchedPaymentType
     if (validatedBody.paymentTypeCode && !paymentType) {
@@ -388,8 +480,21 @@ export async function handleCreatePaymentIntent(request: Request) {
       })
     } catch (e: any) {
       if (e?.code === 'P2002' && isIdempotencyConflict(e)) {
+        // Scoped by TENANT, not just application. The key is caller-supplied,
+        // so an application-wide lookup returned another tenant's payment:
+        // `{ paymentId, reference, status }` of a row this caller does not own,
+        // and its own genuine deposit was never created.
+        //
+        // `tenant` is nullable here — a deposit does not require one. A
+        // tenant-less deposit dedupes only against other tenant-less deposits,
+        // which is why the constraint includes the column: `tenantId: null`
+        // matches IS NULL, so this cannot see a tenant-owned row.
         const existing = await db.paymentIntent.findFirst({
-          where: { applicationId: application.id, idempotencyKey: validatedBody.idempotencyKey },
+          where: {
+            applicationId: application.id,
+            tenantId: tenant?.id ?? null,
+            idempotencyKey: validatedBody.idempotencyKey,
+          },
         })
         if (existing) {
           return NextResponse.json({

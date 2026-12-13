@@ -35,7 +35,7 @@ import { NextResponse } from 'next/server'
 import { db } from '@/lib/db'
 import { findApplicationByApiKey } from '@/lib/application-auth'
 import { maskRecipient } from '@/lib/recipient-mask'
-import { checkRateLimit } from '@/lib/rate-limit'
+import { checkRateLimit, tenantScopedKey } from '@/lib/rate-limit'
 
 /** Higher than the send limit: polling status is cheap and read-only. */
 const READ_TOKENS_PER_MINUTE = 240
@@ -57,7 +57,7 @@ export async function GET(
       return NextResponse.json({ error: 'Invalid or missing API key' }, { status: 401 })
     }
 
-    const decision = await checkRateLimit('sms-status', apiKey, {
+    const decision = await checkRateLimit('sms-status', tenantScopedKey(apiKey, null), {
       tokens: READ_TOKENS_PER_MINUTE,
       window: '1 m',
     })
@@ -85,8 +85,19 @@ export async function GET(
 
     // Scoped by application: a reference that exists under another application
     // is indistinguishable from one that does not exist.
+    //
+    // Also scoped by tenant when the presented key belongs to one. `tenantId`
+    // is null for messages sent before attribution existed and for
+    // application-level sends, so the tenant filter is a match on this tenant's
+    // own id and never a match on "unattributed" — a tenant key cannot read
+    // history that was never assigned, or it would read every tenant's.
+    const tenantKey = auth?.tenant ?? null
     const row = await db.smsMessage.findFirst({
-      where: { reference: trimmed, applicationId: application.id },
+      where: {
+        reference: trimmed,
+        applicationId: application.id,
+        ...(tenantKey ? { tenantId: tenantKey.id } : {}),
+      },
     })
     if (!row) {
       return NextResponse.json({ error: 'Message not found' }, { status: 404 })

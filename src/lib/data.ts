@@ -340,7 +340,11 @@ export async function getPendingNotifications() {
       nextRetryAt: { lte: new Date() }, // only due rows — uses @@index([status, nextRetryAt])
     },
     include: {
-      paymentIntent: { include: { application: true } },
+      // The tenant rides along so a retried notification re-signs with the same
+      // key the original attempt used. `payment_intents.tenant_id` is a real FK
+      // (ON DELETE SET NULL), and `tenant` is nullable there, so a tenant-less
+      // collection simply resolves to the application secret as before.
+      paymentIntent: { include: { application: true, tenant: true } },
       application: true,
     },
     orderBy: { nextRetryAt: 'asc' },

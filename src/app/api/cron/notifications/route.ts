@@ -89,6 +89,9 @@ async function getDuePayoutNotifications() {
       status: { in: ['pending', 'failed_retrying'] },
       nextRetryAt: { lte: new Date() },
     },
+    // The payout's tenant, so the retry re-signs with the tenant's own key
+    // instead of downgrading to the application-wide one.
+    include: { payoutIntent: { select: { tenant: true } } },
     orderBy: { nextRetryAt: 'asc' },
     take: 100,
   })
@@ -112,7 +115,7 @@ async function getStaleDispatchedPaymentNotifications() {
   const candidates = await db.internalNotification.findMany({
     where: { status: 'dispatched', lastAttemptAt: { lte: cutoff } },
     include: {
-      paymentIntent: { include: { application: true } },
+      paymentIntent: { include: { application: true, tenant: true } },
       application: true,
     },
     orderBy: { lastAttemptAt: 'asc' },
@@ -130,6 +133,7 @@ async function getStaleDispatchedPayoutNotifications() {
   const cutoff = new Date(Date.now() - staleMs)
   const candidates = await db.payoutNotification.findMany({
     where: { status: 'dispatched', lastAttemptAt: { lte: cutoff } },
+    include: { payoutIntent: { select: { tenant: true } } },
     orderBy: { lastAttemptAt: 'asc' },
     take: 25,
   })
@@ -167,12 +171,17 @@ async function handleRetry(request: Request) {
         break
       }
 
-      const outcome = await deliverQueuedNotification({
-        id: row.id,
-        url: row.url,
-        payload: row.payload,
-        applicationId: row.applicationId,
-      })
+      const outcome = await deliverQueuedNotification(
+        {
+          id: row.id,
+          url: row.url,
+          payload: row.payload,
+          applicationId: row.applicationId,
+        },
+        // Re-sign with the tenant's own key when it has one, so a retry cannot
+        // silently downgrade to the shared application secret.
+        { tenant: (row as any).paymentIntent?.tenant ?? null }
+      )
 
       if (outcome.success) {
         await recordNotificationDelivered(
@@ -223,12 +232,16 @@ async function handleRetry(request: Request) {
       for (const row of duePayouts) {
         if (Date.now() - startedAt > budgetMs) break
 
-        const outcome = await deliverQueuedPayoutNotification({
-          id: row.id,
-          url: row.url,
-          payload: row.payload,
-          applicationId: row.applicationId,
-        })
+        const outcome = await deliverQueuedPayoutNotification(
+          {
+            id: row.id,
+            url: row.url,
+            payload: row.payload,
+            applicationId: row.applicationId,
+          },
+          // Re-sign with the payout's own tenant key when it has one.
+          { tenant: (row as any).payoutIntent?.tenant ?? null }
+        )
 
         if (outcome.success) {
           await recordPayoutNotificationDelivered(
@@ -280,12 +293,16 @@ async function handleRetry(request: Request) {
       for (const row of stalePayments) {
         if (Date.now() - startedAt > budgetMs) break
 
-        const outcome = await deliverQueuedNotification({
-          id: row.id,
-          url: row.url,
-          payload: row.payload,
-          applicationId: row.applicationId,
-        })
+        const outcome = await deliverQueuedNotification(
+          {
+            id: row.id,
+            url: row.url,
+            payload: row.payload,
+            applicationId: row.applicationId,
+          },
+          // Same rule as every other retry: keep the tenant's own signing key.
+          { tenant: (row as any).paymentIntent?.tenant ?? null }
+        )
 
         if (outcome.success) {
           await recordNotificationRowOutcome(row.id, {
@@ -327,12 +344,16 @@ async function handleRetry(request: Request) {
       for (const row of stalePayouts) {
         if (Date.now() - startedAt > budgetMs) break
 
-        const outcome = await deliverQueuedPayoutNotification({
-          id: row.id,
-          url: row.url,
-          payload: row.payload,
-          applicationId: row.applicationId,
-        })
+        const outcome = await deliverQueuedPayoutNotification(
+          {
+            id: row.id,
+            url: row.url,
+            payload: row.payload,
+            applicationId: row.applicationId,
+          },
+          // Re-sign with the payout's own tenant key when it has one.
+          { tenant: (row as any).payoutIntent?.tenant ?? null }
+        )
 
         if (outcome.success) {
           await recordPayoutNotificationRowOutcome(row.id, {

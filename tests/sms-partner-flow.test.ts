@@ -104,6 +104,7 @@ function sendRouteHarness(options: { storedCode?: string } = {}) {
     '@/lib/rate-limit': {
       checkRateLimit: async () => ({ ok: true }),
       clientIdentifier: () => '203.0.113.9',
+      tenantScopedKey: (key: string, tenant?: string | null) => `test_${tenant ?? 'app'}_${key.length}`,
     },
     '@/lib/application-auth': {
       findApplicationByApiKey: async (key: string) =>
@@ -207,7 +208,10 @@ function statusRouteHarness(rows: any[], report: any = null) {
         key === 'partner-key' ? { application: { id: 'app-church', code: 'church' }, usedLegacyPlaintextKey: false } : null,
     },
     '@/lib/recipient-mask': { maskRecipient },
-    '@/lib/rate-limit': { checkRateLimit: async () => ({ ok: true }) },
+    '@/lib/rate-limit': {
+      checkRateLimit: async () => ({ ok: true }),
+      tenantScopedKey: (key: string, tenant?: string | null) => `test_${tenant ?? 'app'}_${key.length}`,
+    },
   })
   return route
 }

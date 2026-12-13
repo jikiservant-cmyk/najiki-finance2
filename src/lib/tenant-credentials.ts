@@ -53,6 +53,83 @@ function decodeStoredConfig(stored: unknown): Record<string, unknown> | null {
 }
 
 /**
+ * Is this value plausibly a real LivePay credential, or obvious filler?
+ *
+ * `.env` files are full of `test-key`, `changeme`, `xxx` and `123456789`, and a
+ * row saved with those looks exactly like a configured tenant. That matters
+ * because this resolver decides whether a SACCO transacts on its own provider
+ * account or falls back to the platform's — so filler that passes for real
+ * credentials routes money to the wrong account without anything failing.
+ *
+ * The check is deliberately shape-based and conservative: a short or obviously
+ * non-credential value is refused, anything plausible is allowed through.
+ * Refusing a real credential here would be a worse failure than accepting a
+ * junk one, so the bar is "could this be a credential" rather than "is it a good
+ * one". Real LivePay keys are ~50 characters and account numbers are digits.
+ */
+const PLACEHOLDER_VALUES = new Set([
+  'test', 'testkey', 'test-key', 'test_key', 'testing', 'dummy', 'fake',
+  'placeholder', 'changeme', 'change-me', 'example', 'sample', 'todo', 'none',
+  'null', 'undefined', 'secret', 'password', 'xxx', 'aaaa', '1234',
+])
+
+export function looksLikePlaceholderCredential(value: string): boolean {
+  const raw = String(value ?? '').trim()
+  if (!raw) return true
+  const lower = raw.toLowerCase()
+  if (PLACEHOLDER_VALUES.has(lower)) return true
+  // Anything under 10 characters cannot be a LivePay key or an account number.
+  if (raw.length < 10) return true
+  // One character repeated to reach the length floor: `xxxxxxxxxxxx`,
+  // `0000000000000`, `----------`.
+  if (/^(.)\1{2,}$/.test(raw)) return true
+
+  const tokens = lower.split(/[^a-z0-9]+/).filter(Boolean)
+  if (tokens.length === 0) return true
+
+  /**
+   * The words people type when a field is optional and they want to move on.
+   * Deliberately broad, because the decision below only fires when the value is
+   * made of NOTHING ELSE — one real token anywhere is enough to accept it.
+   */
+  const fillerWords = new Set([
+    'todo', 'tbd', 'fixme', 'placeholder', 'example', 'sample', 'dummy', 'fake',
+    'test', 'testing', 'temp', 'temporary', 'changeme', 'change', 'your', 'yours',
+    'insert', 'replace', 'here', 'no', 'not', 'yet', 'none', 'null', 'undefined',
+    'na', 'pending', 'available', 'later', 'default', 'secret', 'password',
+    'key', 'apikey', 'api', 'token', 'account', 'number', 'value', 'xxx', 'aaa', 'abc',
+    'foo', 'bar', 'me', 'please', 'put', 'enter', 'set',
+  ])
+
+  /**
+   * A numeric token that could not be a real account number: one digit
+   * repeated, or a counting sequence. `1002345678` and `0772419384` are
+   * plausible and must be accepted — refusing a real account number would
+   * stop a working tenant, which is the one failure this guard must not have.
+   */
+  const numericFiller = (t: string) =>
+    /^\d+$/.test(t) &&
+    (new Set(t).size <= 1 || ['12345678', '123456789', '1234567890', '0123456789', '1111111111'].includes(t))
+
+  // `testtesttest`, `dummydummy`: one filler word repeated to reach the floor.
+  if (tokens.length === 1) {
+    const stripped = tokens[0].replace(/\d+$/, '')
+    if (stripped.length >= 6 && /^(.{2,8})\1+$/.test(stripped) && fillerWords.has(RegExp.$1)) return true
+  }
+
+  // THE RULE: filler is a value with nothing real in it. Every token is either
+  // a filler word or an implausible number. One genuine token — `live`,
+  // `prod`, `webhook`, a random hex segment — means this is a credential and
+  // it is accepted, even if it also contains "test" or "key".
+  if (tokens.every((t) => fillerWords.has(t) || numericFiller(t))) return true
+
+  // Markers that identify a form template regardless of the rest:
+  // `REPLACE_ME_PLEASE`, `YOUR_API_KEY_HERE`.
+  if (/replace_?me|insert_?here|your_?api|change_?me|put_?your|enter_?your/i.test(raw)) return true
+  return false
+}
+
+/**
  * Return a complete active tenant credential set for `(tenantId, providerId)`.
  *
  * - Never throws on corrupt or un-decryptable rows.
@@ -95,6 +172,17 @@ export async function loadTenantProviderCredentials(
         continue
       }
 
+      // A non-encrypted blob is read (a wholesale refusal would break every
+      // pre-encryption row at once) but never silently: it is cleartext
+      // credentials in a database column, and the operator is the only one who
+      // can migrate it.
+      const storedConfig = row.configJson as Record<string, unknown> | null | undefined
+      const isPlaintextConfig =
+        !!storedConfig &&
+        typeof storedConfig === 'object' &&
+        !Array.isArray(storedConfig) &&
+        typeof (storedConfig as Record<string, unknown>)._encrypted !== 'string'
+
       let raw: Record<string, unknown> | null = null
       try {
         raw = decodeStoredConfig(row.configJson)
@@ -113,6 +201,31 @@ export async function loadTenantProviderCredentials(
       const baseUrl = cleanBaseUrlValue(raw.baseUrl ?? raw.base_url)
 
       if (!apiKey || !accountNo) continue
+
+      if (isPlaintextConfig) {
+        if (
+          looksLikePlaceholderCredential(apiKey) ||
+          looksLikePlaceholderCredential(accountNo)
+        ) {
+          // Refused rather than used: this row would otherwise shadow the
+          // platform fallback and route the tenant's money through a
+          // credential that does not exist.
+          console.warn(
+            `[tenant-credentials] REFUSED placeholder-shaped credentials for ` +
+              `tenant=${tenantId} provider=${providerId} (config row ${row.id ?? 'unknown'}). ` +
+              `The row is stored unencrypted and its values are too short to be real ` +
+              `LivePay credentials. Re-enter them in Setup — saving encrypts the row ` +
+              `and clears this warning.`
+          )
+          continue
+        }
+        console.warn(
+          `[tenant-credentials] Using UNENCRYPTED credentials for ` +
+            `tenant=${tenantId} provider=${providerId} (config row ${row.id ?? 'unknown'}). ` +
+            `These are stored in cleartext. Re-save the provider configuration in ` +
+            `Setup to encrypt them; delete the row if this tenant is retired.`
+        )
+      }
 
       const platformApiKey = cleanApiKeyValue(process.env.LIVEPAY_API_KEY)
       const platformAccountNo = cleanCredentialValue(
