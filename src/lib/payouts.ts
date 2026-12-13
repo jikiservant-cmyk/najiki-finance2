@@ -489,26 +489,75 @@ export async function processPayout(data: {
   const isTerminal = response.status === 'success' || response.status === 'failed'
   const ambiguous = Boolean(response.ambiguous) || (response.success && !response.providerPayoutId)
 
-  await db.$transaction([
-    db.payoutIntent.updateMany({
-      where: { id: payoutIntentId, status: { notIn: ['success', 'failed'] } },
-      data: {
-        status: response.status,
-        providerPayoutId: response.providerPayoutId ?? payout.providerPayoutId,
-        failureReason: response.failureReason ?? null,
-        ambiguous,
-        ...(response.status === 'success' ? { completedAt: new Date() } : {}),
-      },
-    }),
-    db.payoutTransaction.create({
+  // ── Write the answer ONLY if this call still owns the row ─────────────────
+  //
+  // The update below is skipped for a row that is already `success` or
+  // `failed`. It used to be the first half of a `$transaction` whose second
+  // half recorded this response, and the recorded row was written regardless of
+  // whether the first half matched anything. So a payout that failed and was
+  // refunded *while this send was in flight* — a provider "failed" webhook
+  // landing in the window — ended up `failed` in the row with the refund paid,
+  // and simultaneously carrying a `PAYOUT_INITIATED … success` transaction row
+  // from the send that lost the race. The audit trail then contradicted itself
+  // about whether the money left, which is the one question it exists to answer.
+  const updated = await db.payoutIntent.updateMany({
+    where: { id: payoutIntentId, status: { notIn: ['success', 'failed'] } },
+    data: {
+      status: response.status,
+      providerPayoutId: response.providerPayoutId ?? payout.providerPayoutId,
+      failureReason: response.failureReason ?? null,
+      ambiguous,
+      ...(response.status === 'success' ? { completedAt: new Date() } : {}),
+    },
+  })
+
+  if (updated.count === 0) {
+    // Somebody settled this payout while the provider was answering (a webhook
+    // or the poller got there first). `settlePayoutSuccess` and
+    // `settlePayoutFailure` already refuse contradictory transitions and record
+    // a `disputed` row for the operator, so the answer is not lost: record what
+    // the provider said as a reconcilable fact rather than overwriting the row.
+    // Did our answer CONTRADICT the settlement that beat us? That is the case
+    // worth a human: the provider says the money moved while the row records a
+    // refund (or the reverse), so it may be in two places at once. Record it as
+    // `disputed`, the status the operator alert counts. An agreeing duplicate —
+    // a redelivered success on a row already `success` — is benign and keeps
+    // its own status.
+    const settledRow = await db.payoutIntent.findUnique({
+      where: { id: payoutIntentId },
+      select: { status: true },
+    })
+    const contradicts = Boolean(settledRow?.status) && settledRow!.status !== response.status
+
+    await db.payoutTransaction.create({
       data: {
         payoutIntentId,
-        status: response.status,
+        status: contradicts ? 'disputed' : response.status,
         rawProviderResponse: safeJsonStringify(response),
-        note: `PAYOUT_INITIATED | provider=${providerCode} ambiguous=${ambiguous}`,
+        note: contradicts
+          ? `PAYOUT_INITIATED_RACED_SETTLEMENT | provider=${providerCode} answered "${response.status}" but the ` +
+            `payout had already been settled "${settledRow!.status}" — row NOT overwritten, money may have ` +
+            'moved twice, reconcile by reference'
+          : `PAYOUT_INITIATED_RACED_SETTLEMENT | provider=${providerCode} answered "${response.status}" and the ` +
+            'payout was settled the same way elsewhere — row NOT overwritten',
       },
-    }),
-  ])
+    })
+    return {
+      status: response.status,
+      failureReason: response.failureReason ?? null,
+      providerPayoutId: response.providerPayoutId ?? null,
+      ambiguous,
+    }
+  }
+
+  await db.payoutTransaction.create({
+    data: {
+      payoutIntentId,
+      status: response.status,
+      rawProviderResponse: safeJsonStringify(response),
+      note: `PAYOUT_INITIATED | provider=${providerCode} ambiguous=${ambiguous}`,
+    },
+  })
 
   if (response.status === 'failed' && !ambiguous) {
     await settlePayoutFailure({ payoutIntentId, reason: response.failureReason || 'Provider rejected the payout' })
