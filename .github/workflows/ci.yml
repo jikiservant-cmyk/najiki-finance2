@@ -68,9 +68,42 @@ jobs:
         run: npx prisma migrate deploy
 
       - name: The built database matches schema.prisma
-        # Fails if a column exists in the schema but in no migration (the drift
-        # that caused this), or a migration exists that the schema never declares.
-        run: npx prisma migrate diff --from-schema-datasource prisma/schema.prisma --to-schema-datamodel prisma/schema.prisma --exit-code
+        # Fails if the database built by the chain differs from schema.prisma —
+        # a column in the schema that no migration creates (the drift that caused
+        # this), or an object the chain creates that the schema never declares.
+        #
+        # The diff is written out BEFORE the exit code is applied, so a failure
+        # here is diagnosable from the uploaded artifact instead of only from the
+        # log: `--exit-code` is a flag, not a subcommand, so the output and the
+        # verdict are separate commands rather than one pipeline (which would
+        # swallow exit 2 through the pipe).
+        run: |
+          npx prisma migrate diff \
+            --from-schema-datasource prisma/schema.prisma \
+            --to-schema-datamodel prisma/schema.prisma \
+            --script > migrate-diff.sql 2> migrate-diff.err || true
+          echo "── prisma migrate diff (database -> schema.prisma) ──"
+          if [ -s migrate-diff.sql ]; then
+            cat migrate-diff.sql
+            echo "The database built by the migration chain does not match schema.prisma."
+            exit 1
+          fi
+          if [ -s migrate-diff.err ]; then
+            cat migrate-diff.err
+            echo "prisma migrate diff failed to run; the diff above is the reason."
+            exit 1
+          fi
+          echo "No drift: the built database matches schema.prisma."
+
+      - name: Upload the migration diff
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: migrate-diff
+          path: |
+            migrate-diff.sql
+            migrate-diff.err
+          if-no-files-found: ignore
 
       - name: Migrations are idempotent — a second deploy is a no-op
         run: npx prisma migrate deploy
