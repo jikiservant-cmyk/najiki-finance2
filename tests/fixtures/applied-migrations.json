@@ -1,0 +1,7 @@
+{
+  "_comment": "Migrations the live Supabase database reports as applied, with the SHA-256 of the migration file as Prisma recorded it. Regenerate after running `prisma migrate deploy`: query _prisma_migrations and copy checksum for each finished row.",
+  "0_init": "8e30b566e3d64cb309b034b444d371dba9da0b734c02c805bd9a10253bd9aae2",
+  "20261017_sms_notification_delivery": "634b735e3614bf361157e8736f39a6e3499ce6245717ee70700f0ebc8b1878c2",
+  "20261017_sms_report_reconciliation": "0e7f4eb2bbc1728e65097b88f25bd695f67bd78058dbc5f6d6822c26d34e06f0",
+  "20261201_payouts": "35f0ed37fab6b6daa07b3e9ca02b2815eec40ef41950cd9d8e2d4dd7f4da896e"
+}
