@@ -571,3 +571,170 @@ test('GET /api/payouts (list) — a tenant key only ever sees its own rows', asy
   assert.ok(!refs.includes('SACCO-OUT-LUN-2'), `must not leak another tenant's row: ${JSON.stringify(refs)}`)
   assert.ok(refs.includes('SACCO-OUT-KUN-1'), `must still return its own row: ${JSON.stringify(refs)}`)
 })
+
+/* ── messaging ───────────────────────────────────────────────────────────── */
+
+test('POST /api/messaging/send — a tenant key cannot send as another tenant', async () => {
+  const db = createFakeDb({
+    application: [APPLICATION],
+    tenant: TENANTS.map(tenantColumns),
+    smsMessage: [],
+    smsIdempotencyKey: [],
+  })
+  const created: any[] = []
+  const route = loadTsModule<any>('src/app/api/messaging/send/route.ts', {
+    [srcPath('lib/db.ts')]: { db },
+    '@/lib/db': { db },
+    [srcPath('lib/application-auth.ts')]: { findApplicationByApiKey: KUN_TENANT_AUTH },
+    [srcPath('lib/rate-limit.ts')]: {
+      checkRateLimit: async () => ({ ok: true }),
+      clientIdentifier: () => '127.0.0.1',
+    },
+    [srcPath('lib/sms-store.ts')]: {
+      smsStore: {
+        createOrGet: async (params: any) => {
+          created.push(params)
+          return { sms: { id: 'sms_1', reference: 'SMS-1', status: 'queued' }, created: true }
+        },
+      },
+      SmsIdempotencyConflictError: class extends Error {},
+      SmsDailyLimitError: class extends Error {},
+    },
+  })
+
+  const res = await route.POST(
+    new Request('https://gateway.najiki.app/api/messaging/send', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${KUN_KEY}` },
+      body: JSON.stringify({
+        to: '256700000004',
+        message: 'cross tenant sms',
+        applicationCode: 'sacco',
+        tenantCode: 'lun-sac',
+      }),
+    })
+  )
+  const json = await res.json()
+
+  assert.equal(res.status, 409, `expected 409, got ${res.status} ${JSON.stringify(json)}`)
+  assert.equal(json.code, 'TENANT_KEY_SCOPE_MISMATCH')
+  assert.equal(created.length, 0, 'no message may be queued for a sibling tenant')
+})
+
+test('POST /api/messaging/send — a tenant key stamps the message with its own tenant', async () => {
+  const db = createFakeDb({
+    application: [APPLICATION],
+    tenant: TENANTS.map(tenantColumns),
+    smsMessage: [],
+  })
+  const created: any[] = []
+  const route = loadTsModule<any>('src/app/api/messaging/send/route.ts', {
+    [srcPath('lib/db.ts')]: { db },
+    '@/lib/db': { db },
+    [srcPath('lib/application-auth.ts')]: { findApplicationByApiKey: KUN_TENANT_AUTH },
+    [srcPath('lib/rate-limit.ts')]: {
+      checkRateLimit: async () => ({ ok: true }),
+      clientIdentifier: () => '127.0.0.1',
+    },
+    [srcPath('lib/sms-store.ts')]: {
+      smsStore: {
+        createOrGet: async (params: any) => {
+          created.push(params)
+          return { sms: { id: 'sms_2', reference: 'SMS-2', status: 'queued' }, created: true }
+        },
+      },
+      SmsIdempotencyConflictError: class extends Error {},
+      SmsDailyLimitError: class extends Error {},
+    },
+  })
+
+  const res = await route.POST(
+    new Request('https://gateway.najiki.app/api/messaging/send', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${KUN_KEY}` },
+      body: JSON.stringify({ to: '256700000005', message: 'own sms', applicationCode: 'sacco' }),
+    })
+  )
+
+  assert.equal(res.status, 202, await res.clone().text())
+  assert.equal(created[0]?.tenantId, 'tenant_kun', 'the message must be attributed to the key tenant')
+})
+
+test('the real SMS store persists the tenant attribution', async () => {
+  // The route tests stub `createOrGet`, which means they would still pass if the
+  // store silently dropped `tenantId` — a mutation proved exactly that. This
+  // drives the real store against the fake DB so the persistence itself is
+  // covered.
+  const db = createFakeDb({
+    application: [APPLICATION],
+    tenant: TENANTS.map(tenantColumns),
+    smsMessage: [],
+  })
+  const store = loadTsModule<any>('src/lib/sms-store.ts', {
+    [srcPath('lib/db.ts')]: { db },
+    '@/lib/db': { db },
+  })
+
+  // `$queryRawUnsafe` is the advisory lock; stub it as a no-op for the fake DB.
+  ;(db as any).$queryRawUnsafe = async () => [{ '?column?': '1' }]
+
+  const result = await store.smsStore.createOrGet({
+    recipient: '256700000007',
+    message: 'attributed',
+    applicationCode: 'sacco',
+    providerCode: 'africastalking',
+    cost: 0,
+    applicationId: 'app_sacco',
+    tenantId: 'tenant_kun',
+    dailyLimit: 100,
+  })
+
+  assert.ok(result?.sms, 'the store must return a message')
+  const row = db.rows.smsMessage.find((r: Row) => r.recipient === '256700000007')
+  assert.equal(row?.tenantId, 'tenant_kun', 'the stored row must carry the tenant')
+})
+
+test('GET /api/messaging/sms/[reference] — a tenant key cannot read another tenant\'s message', async () => {
+  const db = createFakeDb({
+    application: [APPLICATION],
+    tenant: TENANTS.map(tenantColumns),
+    smsDeliveryReport: [],
+  })
+  const route = loadTsModule<any>('src/app/api/messaging/sms/[reference]/route.ts', {
+    [srcPath('lib/db.ts')]: { db },
+    '@/lib/db': { db },
+    [srcPath('lib/application-auth.ts')]: { findApplicationByApiKey: KUN_TENANT_AUTH },
+    [srcPath('lib/rate-limit.ts')]: {
+      checkRateLimit: async () => ({ ok: true }),
+      clientIdentifier: () => '127.0.0.1',
+    },
+  })
+  db.rows.smsMessage = [
+    {
+      id: 'sms_lun',
+      reference: 'SMS-LUN-1',
+      recipient: '256700000006',
+      message: 'lun only',
+      status: 'delivered',
+      attemptCount: 1,
+      applicationId: 'app_sacco',
+      applicationCode: 'sacco',
+      providerCode: 'africastalking',
+      cost: 30,
+      senderId: null,
+      idempotencyKey: null,
+      providerMessageId: 'PM_1',
+      tenantId: 'tenant_lun',
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    },
+  ]
+
+  const res = await route.GET(
+    new Request('https://gateway.najiki.app/api/messaging/sms/SMS-LUN-1', {
+      headers: { Authorization: `Bearer ${KUN_KEY}` },
+    }),
+    { params: Promise.resolve({ reference: 'SMS-LUN-1' }) }
+  )
+  assert.equal(res.status, 404, 'another tenant\'s message must be indistinguishable from missing')
+})

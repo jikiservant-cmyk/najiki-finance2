@@ -72,6 +72,7 @@ export class SmsDailyLimitError extends Error {
 function newSmsData(params: {
   recipient: string; message: string; applicationCode: string; providerCode: string
   cost: number; applicationId?: string | null; senderId?: string | null; idempotencyKey?: string | null
+  tenantId?: string | null
 }) {
   return {
     id: newId(), reference: newReference(), recipient: params.recipient,
@@ -79,6 +80,7 @@ function newSmsData(params: {
     applicationId: params.applicationId ?? null, applicationCode: params.applicationCode,
     providerCode: params.providerCode, cost: params.cost,
     senderId: params.senderId ?? null, idempotencyKey: params.idempotencyKey ?? null,
+    tenantId: params.tenantId ?? null,
   }
 }
 
@@ -111,6 +113,12 @@ export const smsStore = {
     senderId?: string | null
     idempotencyKey?: string | null
     dailyLimit: number
+    /**
+     * The tenant this message is sent for. Recorded so the delivery-status
+     * endpoint can scope a per-tenant key to its own history; a tenant-less
+     * send leaves it null.
+     */
+    tenantId?: string | null
   }): Promise<{ sms: SmsRequest; created: boolean }> => {
     const key = params.idempotencyKey?.trim() || null
 

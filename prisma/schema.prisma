@@ -69,6 +69,12 @@ model SmsMessage {
   applicationId     String?      @map("application_id")
   application       Application? @relation(fields: [applicationId], references: [id])
   applicationCode   String       @map("application_code")
+
+  /// The tenant that sent this message, when a tenant key (or a tenant-scoped
+  /// send) identified one. NULL means unattributed — never "visible to every
+  /// tenant". A tenant key can only read rows carrying its own id.
+  tenantId          String?      @map("tenant_id")
+  tenant            Tenant?      @relation(fields: [tenantId], references: [id], onDelete: SetNull)
   providerCode      String       @map("provider_code")
   cost              Int          @default(0)
   senderId          String?      @map("sender_id")
@@ -164,6 +170,7 @@ model Tenant {
 
   paymentIntents        PaymentIntent[]
   tenantProviderConfigs TenantProviderConfig[]
+  smsMessages           SmsMessage[]
   wallets               WalletAccount[]
   payoutIntents         PayoutIntent[]
   payoutRejections      PayoutRejection[]

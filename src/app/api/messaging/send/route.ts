@@ -4,6 +4,7 @@ import { smsStore, SMS_COST_PLACEHOLDER, SmsDailyLimitError, SmsIdempotencyConfl
 import { smsQueue } from '@/lib/sms-queue'
 import { checkRateLimit, clientIdentifier } from '@/lib/rate-limit'
 import { findApplicationByApiKey } from '@/lib/application-auth'
+import { db } from '@/lib/db'
 import {
   SmsInputSchema,
   MAX_SMS_BODY_BYTES,
@@ -83,13 +84,17 @@ export async function POST(request: Request) {
     }
 
     let application: any = null
+    // Hoisted out of the try so the tenant scope of the presented key is
+    // available further down; a throw leaves it null, which is the same state
+    // as an application-level key.
+    let auth: Awaited<ReturnType<typeof findApplicationByApiKey>> = null
 
     // 2. Authenticate against the registered applications.
     // Hash-first, with a fallback to the legacy cleartext column — see
     // src/lib/application-auth.ts.
     if (apiKey) {
       try {
-        const auth = await findApplicationByApiKey(apiKey)
+        auth = await findApplicationByApiKey(apiKey)
         application = auth?.application ?? null
       } catch (dbErr) {
         console.warn('[Messaging API] DB lookup by API key failed:', dbErr)
@@ -133,6 +138,51 @@ export async function POST(request: Request) {
     const appId = application.id
     const customSender = from || senderId || undefined
 
+    // ── A tenant key texts only as its own tenant ────────────────────────────
+    //
+    // SMS is not a money path, but an unattributed message is still a problem:
+    // it is billed against the application's quota, and its delivery status is
+    // readable by whoever can name its reference. A tenant key is pinned to its
+    // own tenant here, and the attribution is persisted so the status endpoint
+    // can scope it.
+    const tenantKey = auth?.tenant ?? null
+    const requestedTenantCode = parsed.data.tenantCode?.trim() || null
+    let attributedTenantId: string | null = tenantKey?.id ?? null
+
+    if (tenantKey) {
+      if (requestedTenantCode && requestedTenantCode !== tenantKey.code) {
+        return NextResponse.json(
+          {
+            error:
+              `This API key belongs to tenant "${tenantKey.code}" and cannot send ` +
+              `SMS as "${requestedTenantCode}".`,
+            code: 'TENANT_KEY_SCOPE_MISMATCH',
+            keyTenant: tenantKey.code,
+            requestedTenant: requestedTenantCode,
+          },
+          { status: 409 }
+        )
+      }
+    } else if (requestedTenantCode) {
+      // An application-level key may name a tenant, but only one that belongs
+      // to this application — otherwise a message could be attributed to
+      // somebody else's tenant entirely.
+      const named = await db.tenant.findFirst({
+        where: { applicationId: appId, code: requestedTenantCode },
+        select: { id: true },
+      })
+      if (!named) {
+        return NextResponse.json(
+          {
+            error: `tenantCode "${requestedTenantCode}" is not an active tenant of this application`,
+            code: 'UNKNOWN_TENANT',
+          },
+          { status: 404 }
+        )
+      }
+      attributedTenantId = named.id
+    }
+
     // 5. Create the message record, deduplicated on the caller's key if given.
     // A partner whose request times out cannot tell whether the SMS was sent,
     // so the sane retry is the same request again. Without this, every retry
@@ -141,6 +191,7 @@ export async function POST(request: Request) {
       recipient: to,
       message,
       applicationCode: appCode,
+      tenantId: attributedTenantId,
       providerCode: 'africastalking', // default provider
       // Placeholder until the provider reports the real charge; overwritten
       // by smsQueue via smsStore.updateProviderCost(). See SMS_COST_PLACEHOLDER.
