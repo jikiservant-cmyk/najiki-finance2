@@ -1,6 +1,7 @@
 import { NextResponse } from 'next/server'
 import { after } from 'next/server'
 import { smsStore, SMS_COST_PLACEHOLDER, SmsDailyLimitError, SmsIdempotencyConflictError } from '@/lib/sms-store'
+import { checkPayoutPhone } from '@/lib/payout-security'
 import { smsQueue } from '@/lib/sms-queue'
 import { checkRateLimit, clientIdentifier, tenantScopedKey } from '@/lib/rate-limit'
 import { findApplicationByApiKey } from '@/lib/application-auth'
@@ -67,6 +68,35 @@ export async function POST(request: Request) {
     }
     const { to, message, applicationCode, from, senderId, apiKey: bodyApiKey } = parsed.data
     const idempotencyKey = keyHeader || parsed.data.idempotencyKey || null
+
+    // ── The destination must be one a message can actually reach ──────────────
+    //
+    // `SmsInputSchema` checks the SHAPE (`^\+?[0-9]{9,15}$`), which every one of
+    // these passes. They are not phone numbers:
+    //
+    //   000000000000000 → normalizeToE164 → +25600000000000000  (17 digits)
+    //   123456789012345 → normalizeToE164 → +123456789012345    (no such country
+    //                                                             code/subscriber)
+    //   +254712345678   → a Kenyan mobile, refused by the money path
+    //
+    // Every one was accepted with `202 queued` and handed to the provider. The
+    // partner got a reference and their own tracking said the gateway had it;
+    // the message was billed and nobody received it. The failure surfaced only
+    // as spend with no delivery.
+    //
+    // Same rule as the money path, for the same reason: this gateway serves
+    // Ugandan mobile numbers, and a destination it cannot dial is a bug the
+    // caller should hear about synchronously, not a queued message.
+    const destination = checkPayoutPhone(to)
+    if (!destination.ok) {
+      return NextResponse.json(
+        {
+          error: `Invalid destination number: ${destination.detail}`,
+          code: `SMS_PHONE_${destination.reason}`,
+        },
+        { status: 400 }
+      )
+    }
 
     // 1. Resolve API key from Authorization header, x-api-key header, or body
     const authHeader = request.headers.get('Authorization')
