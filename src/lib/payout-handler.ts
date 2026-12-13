@@ -850,6 +850,25 @@ export async function handleCancelPayout(request: Request, reference: string) {
     if (!payout || payout.applicationId !== auth.application.id) {
       return NextResponse.json({ error: 'Payout not found' }, { status: 404 })
     }
+
+    // A per-tenant key acts for its own tenant ONLY — the same rule the create,
+    // list and status paths already enforce. Without it, cancelling is not a
+    // read: a `pending` cancel REFUNDS the debit, so a sibling's key could flip
+    // a competitor's genuine withdrawal to `failed` and return the money to the
+    // wallet it came from. The victim's member is never paid and the row reads
+    // as cancelled.
+    //
+    // 404 rather than 403, matching the status path: a key that does not own a
+    // row should not be able to tell that it exists.
+    const cancelKeyTenant = auth.tenant ?? null
+    if (cancelKeyTenant && payout.tenantId !== cancelKeyTenant.id) {
+      console.error(
+        `[payouts] REFUSED cancel of '${payout.reference}' by tenant key ` +
+          `"${cancelKeyTenant.code}": the payout belongs to tenant ${payout.tenantId ?? '(none)'}`
+      )
+      return NextResponse.json({ error: 'Payout not found' }, { status: 404 })
+    }
+
     if (isTerminalPayoutStatus(payout.status)) {
       return NextResponse.json(
         { error: `Payout is already ${payout.status} and cannot be cancelled.`, status: payout.status },
