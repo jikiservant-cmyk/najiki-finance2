@@ -100,6 +100,13 @@ model SmsMessage {
   @@index([status, notificationDeliveredAt], map: "sms_messages_notification_pending_idx")
   @@index([providerMessageId])
   @@index([recipient, createdAt])
+  // The per-tenant daily SMS ceiling counts today's messages by
+  // (application_id, tenant_id, created_at) — see `quotaScope` in
+  // `src/lib/sms-store.ts`. Without this index that count is a scan, and it now
+  // runs on the send path for every tenant. Created by
+  // `20261208_sms_tenant_scope`; declared here so the migration chain and the
+  // schema agree (they did not, which is what the drift check was reporting).
+  @@index([tenantId, createdAt])
   // Scoped per application AND per tenant. The key is client-supplied, so
   // application-wide uniqueness let one tenant present a sibling's key: the
   // dedup lookup returned the sibling's row, and a real send was suppressed as
