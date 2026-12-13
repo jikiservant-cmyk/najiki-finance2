@@ -191,69 +191,6 @@ export async function handleCreatePayout(request: Request) {
       if (!tenantDecision.ok) return rateLimitResponse(tenantDecision)
     }
 
-    // ── 4. Idempotency, scoped to the application ────────────────────────────
-    const existing = await db.payoutIntent.findFirst({
-      where: { applicationId: application.id, idempotencyKey: validatedBody.idempotencyKey },
-    })
-    if (existing) {
-      // ── Ambiguous and failed rows are TERMINAL for this key ────────────────
-      //
-      // Returning `duplicate: true` with a `failed` status reads to a partner as
-      // "that attempt failed, so this key is spent and I may retry with a new
-      // one" — and a new key sends the money a second time. The safe contract is
-      // stricter:
-      //
-      //   • `failed`    — the debit was reversed, so the partner must use a NEW
-      //                   key to genuinely try again; a silent `duplicate` would
-      //                   hide that the first attempt did nothing.
-      //   • `ambiguous` — money MAY have moved. This key must never produce a
-      //                   second send under any circumstances.
-      //
-      // Both are refused with an explicit code so the partner cannot mistake a
-      // replay for a fresh attempt.
-      const isTerminal = existing.status === 'success' || existing.status === 'failed'
-      if (existing.ambiguous && !isTerminal) {
-        return NextResponse.json(
-          {
-            error:
-              'This withdrawal is already in flight with an unconfirmed outcome. It is being ' +
-              'reconciled automatically — polling this key is safe, sending it again is not.',
-            code: 'PAYOUT_IDEMPOTENCY_AMBIGUOUS',
-            payoutId: existing.id,
-            reference: existing.reference,
-            status: existing.status,
-            ambiguous: true,
-            duplicate: true,
-          },
-          { status: 409 }
-        )
-      }
-      if (existing.status === 'failed') {
-        return NextResponse.json(
-          {
-            error:
-              'This withdrawal ended as failed and its debit was reversed. A retry needs a new ' +
-              'idempotencyKey, so the two attempts stay distinguishable in the ledger.',
-            code: 'PAYOUT_IDEMPOTENCY_SPENT',
-            payoutId: existing.id,
-            reference: existing.reference,
-            status: 'failed',
-            failureReason: existing.failureReason ?? null,
-            duplicate: true,
-          },
-          { status: 409 }
-        )
-      }
-      return NextResponse.json({
-        payoutId: existing.id,
-        reference: existing.reference,
-        status: existing.status,
-        amount: Number(existing.amount),
-        currency: existing.currency,
-        duplicate: true,
-      })
-    }
-
     // ── Destination number ───────────────────────────────────────────────────
     const phoneCheck = checkPayoutPhone(validatedBody.phoneNumber)
     if (!phoneCheck.ok) {
@@ -398,6 +335,79 @@ export async function handleCreatePayout(request: Request) {
         },
         { status: 409 }
       )
+    }
+
+    // ── 4. Idempotency, scoped to the TENANT within the application ──────────
+    //
+    // The key is caller-supplied. Scoping only by application made one tenant's
+    // key visible to its siblings: a payout submitted with a key another tenant
+    // had used returned that tenant's existing payout instead of creating this
+    // one, so this tenant's payout silently did not happen and it was handed a
+    // reference it does not own.
+    const existing = await db.payoutIntent.findFirst({
+      where: {
+        applicationId: application.id,
+        tenantId: tenant.id,
+        idempotencyKey: validatedBody.idempotencyKey,
+      },
+    })
+    if (existing) {
+      // ── Ambiguous and failed rows are TERMINAL for this key ────────────────
+      //
+      // Returning `duplicate: true` with a `failed` status reads to a partner as
+      // "that attempt failed, so this key is spent and I may retry with a new
+      // one" — and a new key sends the money a second time. The safe contract is
+      // stricter:
+      //
+      //   • `failed`    — the debit was reversed, so the partner must use a NEW
+      //                   key to genuinely try again; a silent `duplicate` would
+      //                   hide that the first attempt did nothing.
+      //   • `ambiguous` — money MAY have moved. This key must never produce a
+      //                   second send under any circumstances.
+      //
+      // Both are refused with an explicit code so the partner cannot mistake a
+      // replay for a fresh attempt.
+      const isTerminal = existing.status === 'success' || existing.status === 'failed'
+      if (existing.ambiguous && !isTerminal) {
+        return NextResponse.json(
+          {
+            error:
+              'This withdrawal is already in flight with an unconfirmed outcome. It is being ' +
+              'reconciled automatically — polling this key is safe, sending it again is not.',
+            code: 'PAYOUT_IDEMPOTENCY_AMBIGUOUS',
+            payoutId: existing.id,
+            reference: existing.reference,
+            status: existing.status,
+            ambiguous: true,
+            duplicate: true,
+          },
+          { status: 409 }
+        )
+      }
+      if (existing.status === 'failed') {
+        return NextResponse.json(
+          {
+            error:
+              'This withdrawal ended as failed and its debit was reversed. A retry needs a new ' +
+              'idempotencyKey, so the two attempts stay distinguishable in the ledger.',
+            code: 'PAYOUT_IDEMPOTENCY_SPENT',
+            payoutId: existing.id,
+            reference: existing.reference,
+            status: 'failed',
+            failureReason: existing.failureReason ?? null,
+            duplicate: true,
+          },
+          { status: 409 }
+        )
+      }
+      return NextResponse.json({
+        payoutId: existing.id,
+        reference: existing.reference,
+        status: existing.status,
+        amount: Number(existing.amount),
+        currency: existing.currency,
+        duplicate: true,
+      })
     }
 
     // The tenant's own provider preference wins when the caller did not name one.
@@ -554,8 +564,16 @@ export async function handleCreatePayout(request: Request) {
       })
     } catch (e: any) {
       if (e?.code === 'P2002') {
+        // Scoped by tenant for the same reason as the lookup above: the key is
+        // caller-supplied, so an application-wide lookup would hand this caller
+        // a sibling tenant's payout — id, reference, amount and status — after a
+        // concurrent insert race.
         const raced = await db.payoutIntent.findFirst({
-          where: { applicationId: application.id, idempotencyKey: validatedBody.idempotencyKey },
+          where: {
+            applicationId: application.id,
+            tenantId: tenant.id,
+            idempotencyKey: validatedBody.idempotencyKey,
+          },
         })
         if (raced) {
           return NextResponse.json({

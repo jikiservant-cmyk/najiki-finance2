@@ -134,8 +134,18 @@ export const smsStore = {
       const dayStart = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()))
       const dayEnd = new Date(dayStart.getTime() + 24 * 60 * 60 * 1000)
       if (key) {
+        // Scoped by TENANT as well as application. `idempotencyKey` is
+        // client-supplied, so application-wide dedup let one tenant present a
+        // sibling's key and receive that sibling's message record (or have a
+        // real send suppressed as "already sent"). A tenant-less send keeps its
+        // own namespace for the same reason — it must not collide with an
+        // attributed tenant's key either.
         const existing = await tx.smsMessage.findFirst({
-          where: { applicationId: params.applicationId, idempotencyKey: key },
+          where: {
+            applicationId: params.applicationId,
+            idempotencyKey: key,
+            tenantId: params.tenantId ?? null,
+          },
         })
         if (existing) {
           if (existing.recipient !== params.recipient || existing.message !== params.message ||

@@ -41,6 +41,11 @@ export async function flushPendingNotificationsForPayment(
         paymentIntentId,
         status: { in: ['pending', 'failed_retrying'] },
       },
+      // The tenant rides along so the retry re-signs with the key the first
+      // attempt used. Without it this recovery path silently downgraded a
+      // tenant-scoped notification to the shared application key — the same
+      // notification having two different signers depending on the attempt.
+      include: { paymentIntent: { select: { tenant: true } } },
       orderBy: { createdAt: 'asc' },
       take: 5,
     })
@@ -50,6 +55,7 @@ export async function flushPendingNotificationsForPayment(
       const outcome = await deliverQueuedNotification(row, {
         fallbackSecret: opts.fallbackWebhookSecret ?? null,
         fallbackSecrets: opts.fallbackWebhookSecrets,
+        tenant: (row as any).paymentIntent?.tenant ?? null,
       })
       if (outcome.success) {
         await recordNotificationDelivered(
@@ -336,6 +342,9 @@ export async function reconcileProcessingPayments(
           status: { in: ['pending', 'failed_retrying'] },
           OR: [{ nextRetryAt: null }, { nextRetryAt: { lte: new Date() } }],
         },
+        // Same reason as the per-payment flush above: a retry must keep the
+        // tenant's own signing key rather than falling back to the shared one.
+        include: { paymentIntent: { select: { tenant: true } } },
         orderBy: { createdAt: 'asc' },
         take: limit,
       })
@@ -344,7 +353,9 @@ export async function reconcileProcessingPayments(
         if (Date.now() - startedAt >= budgetMs) break
         retriedNotifications++
         try {
-          const outcome = await deliverQueuedNotification(row)
+          const outcome = await deliverQueuedNotification(row, {
+            tenant: (row as any).paymentIntent?.tenant ?? null,
+          })
           if (outcome.success) {
             await recordNotificationDelivered(
               row.paymentIntentId,

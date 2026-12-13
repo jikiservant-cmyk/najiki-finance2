@@ -185,20 +185,6 @@ export async function handleCreatePaymentIntent(request: Request) {
       if (!tenantDecision.ok) return rateLimitResponse(tenantDecision)
     }
 
-    // 3. Idempotency scoped to application
-    const existingIntent = await db.paymentIntent.findFirst({
-      where: {
-        applicationId: application.id,
-        idempotencyKey: validatedBody.idempotencyKey,
-      },
-    })
-    if (existingIntent) {
-      return NextResponse.json({
-        paymentId: existingIntent.id,
-        reference: existingIntent.reference,
-        status: existingIntent.status,
-      })
-    }
 
     // Provider selection
     const requestedProviderCode = validatedBody.providerCode?.trim().toLowerCase()
@@ -299,6 +285,34 @@ export async function handleCreatePaymentIntent(request: Request) {
         `[payments] Resolved tenant "${tenant.code}" (matchedBy=${tenantLookup.resolved.matchedBy}) for requested tenantCode="${validatedBody.tenantCode ?? ''}"`
       )
     }
+
+    // ── Idempotency, now that the tenant is known ──────────────────────────
+    //
+    // This check used to sit before tenant resolution and was scoped only by
+    // application. `idempotencyKey` is caller-supplied, so tenant B could
+    // present a key tenant A had used and receive A's
+    // `{ paymentId, reference, status }` — a cross-tenant disclosure of the
+    // ledger's identifiers — while B's own genuine deposit was never created.
+    //
+    // It cannot move earlier: scoping by tenant requires the tenant. The tenant
+    // guards above have already run, so by here the row we may replay is one
+    // this caller is entitled to see. `tenant` is nullable, and a tenant-less
+    // deposit dedupes only against other tenant-less deposits.
+    const existingIntent = await db.paymentIntent.findFirst({
+      where: {
+        applicationId: application.id,
+        tenantId: tenant?.id ?? null,
+        idempotencyKey: validatedBody.idempotencyKey,
+      },
+    })
+    if (existingIntent) {
+      return NextResponse.json({
+        paymentId: existingIntent.id,
+        reference: existingIntent.reference,
+        status: existingIntent.status,
+      })
+    }
+
 
     let paymentType = fetchedPaymentType
     if (validatedBody.paymentTypeCode && !paymentType) {
@@ -442,8 +456,21 @@ export async function handleCreatePaymentIntent(request: Request) {
       })
     } catch (e: any) {
       if (e?.code === 'P2002' && isIdempotencyConflict(e)) {
+        // Scoped by TENANT, not just application. The key is caller-supplied,
+        // so an application-wide lookup returned another tenant's payment:
+        // `{ paymentId, reference, status }` of a row this caller does not own,
+        // and its own genuine deposit was never created.
+        //
+        // `tenant` is nullable here — a deposit does not require one. A
+        // tenant-less deposit dedupes only against other tenant-less deposits,
+        // which is why the constraint includes the column: `tenantId: null`
+        // matches IS NULL, so this cannot see a tenant-owned row.
         const existing = await db.paymentIntent.findFirst({
-          where: { applicationId: application.id, idempotencyKey: validatedBody.idempotencyKey },
+          where: {
+            applicationId: application.id,
+            tenantId: tenant?.id ?? null,
+            idempotencyKey: validatedBody.idempotencyKey,
+          },
         })
         if (existing) {
           return NextResponse.json({

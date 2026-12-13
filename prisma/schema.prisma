@@ -100,10 +100,13 @@ model SmsMessage {
   @@index([status, notificationDeliveredAt], map: "sms_messages_notification_pending_idx")
   @@index([providerMessageId])
   @@index([recipient, createdAt])
-  // Scoped per application, like payment idempotency: two partners may pick the
-  // same key without colliding. NULLs are distinct in Postgres, so messages
-  // sent without a key are unaffected.
-  @@unique([applicationId, idempotencyKey])
+  // Scoped per application AND per tenant. The key is client-supplied, so
+  // application-wide uniqueness let one tenant present a sibling's key: the
+  // dedup lookup returned the sibling's row, and a real send was suppressed as
+  // "already sent" — or, with the tenant-aware store, the insert hit this
+  // constraint and 500'd. NULLs are distinct in Postgres, so messages sent
+  // without a key are unaffected, and a tenant-less send has its own namespace.
+  @@unique([applicationId, tenantId, idempotencyKey])
   @@index([applicationCode, createdAt])
   @@map("sms_messages")
   @@schema("public")
@@ -247,7 +250,7 @@ model PaymentIntent {
   internalNotifications InternalNotification[]
   ledgerEntries         LedgerEntry[]
 
-  @@unique([applicationId, idempotencyKey])
+  @@unique([applicationId, tenantId, idempotencyKey])
   @@index([status, lastPolledAt])
   @@index([applicationId])
   @@index([tenantId])
@@ -473,7 +476,7 @@ model PayoutIntent {
   transactions  PayoutTransaction[]
   notifications PayoutNotification[]
 
-  @@unique([applicationId, idempotencyKey])
+  @@unique([applicationId, tenantId, idempotencyKey])
   @@index([status, lastPolledAt])
   @@index([applicationId, status, createdAt])
   @@index([tenantId])

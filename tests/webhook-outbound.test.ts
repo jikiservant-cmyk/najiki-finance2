@@ -1039,3 +1039,42 @@ test('PENTEST: the QStash fallback must not publish an unsigned notification', a
     await church.close()
   }
 })
+
+test('PENTEST: every retry path passes the tenant to the delivery function', async () => {
+  // ATTACK
+  // ------
+  // `deliverQueuedNotification` signs with the tenant's key only when it is
+  // given one. Any call site that omits it silently downgrades to the shared
+  // application key — so the same notification has different signers depending
+  // on which attempt you look at, and a partner trusting the shared key accepts
+  // a notification the tenant key could not satisfy.
+  //
+  // This is a source-contract test on purpose. The fake database used by the
+  // HTTP tests does not resolve nested relation selects, so an HTTP test cannot
+  // observe `include: { paymentIntent: { select: { tenant: true } } }` — it
+  // would pass whether or not the include existed. The wiring is what regresses
+  // here, and the wiring is what is asserted.
+  const { readFile } = await import('node:fs/promises')
+  const source = await readFile(new URL('../src/lib/reconcile-payments.ts', import.meta.url), 'utf8')
+
+  const callSites = [...source.matchAll(/deliverQueuedNotification\(([\s\S]{0,400}?)\)\s*\n?/g)]
+  assert.ok(callSites.length >= 2, `expected the two retry sites, found ${callSites.length}`)
+
+  for (const [index, match] of callSites.entries()) {
+    const call = match[1]
+    assert.match(
+      call,
+      /tenant:/,
+      `retry site ${index + 1} calls deliverQueuedNotification without a tenant, so it would ` +
+        `re-sign with the shared application key: ${call.replace(/\s+/g, ' ').slice(0, 160)}`
+    )
+  }
+
+  // The tenant must come from the notification's payment intent, not from a
+  // constant, or every retry would sign with whatever was hard-coded.
+  assert.match(
+    source,
+    /include:\s*\{\s*paymentIntent:\s*\{\s*select:\s*\{\s*tenant:\s*true\s*\}/,
+    'the notification query must load its payment intent\'s tenant'
+  )
+})

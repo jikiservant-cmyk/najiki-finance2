@@ -234,6 +234,11 @@ export function createFakeDb(seed: FakeDbSeed = {}): FakeDb {
       if (typeof arg === 'function') return arg(db)
       return Promise.all(arg)
     },
+    // The advisory lock that serialises sends inside a transaction. A test has
+    // one process and no concurrency, so taking the lock is a no-op — but the
+    // call has to exist, or code that opens a transaction cannot be exercised
+    // at all (which is why SMS idempotency had no test).
+    $queryRawUnsafe: async () => [{ 'pg_advisory_xact_lock': 'noop' }],
     reset: () => {
       for (const table of TABLE_NAMES) rows[table] = []
     },
