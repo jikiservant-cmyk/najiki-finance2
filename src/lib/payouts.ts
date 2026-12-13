@@ -563,12 +563,31 @@ export async function settlePayoutFailure(input: {
     },
   })
 
-  const reversal = await reversePayoutDebit({
-    payoutIntentId: payout.id,
-    currency: payout.currency,
-    amountMinor,
-    reason: input.reason,
-  })
+  // ── Refund ONLY if this call is the one that moved the row ────────────────
+  //
+  // The check at the top of this function reads `payout.status`, and a read is
+  // not a lock. If a success commits between that read and here, the updateMany
+  // above correctly does nothing (`notIn: ['success']`) — but the refund used
+  // to run anyway, because reversal was never gated on it. The tenant was then
+  // credited for a payout the provider had actually made: they held the money
+  // and the member received it.
+  //
+  // `updated.count === 0` means the row was not in a state this call may fail
+  // (it is already `success`, or another process settled it first). In that
+  // case there is nothing to reverse, and reversing on a guess is precisely the
+  // double-payout this function exists to prevent.
+  //
+  // `reversePayoutDebit` keeps its own idempotency key, so a genuine retry that
+  // does win the transition still cannot double-credit.
+  const reversal =
+    updated.count > 0
+      ? await reversePayoutDebit({
+          payoutIntentId: payout.id,
+          currency: payout.currency,
+          amountMinor,
+          reason: input.reason,
+        })
+      : { credited: false, walletId: null as string | null }
 
   if (updated.count > 0) {
     await db.payoutTransaction.create({
