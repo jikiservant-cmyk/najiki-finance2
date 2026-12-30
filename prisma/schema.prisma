@@ -614,3 +614,53 @@ model PayoutNotification {
   @@schema("public")
 }
 
+/// Private to the authenticated super admin; accessed only through the server.
+model PlannerTask {
+  ownerId   String   @map("owner_id")
+  id        String
+  day       String
+  text      String
+  category  String
+  done      Boolean  @default(false)
+  createdAt DateTime @default(now()) @map("created_at")
+
+  @@id([ownerId, id])
+  @@index([ownerId, day, createdAt])
+  @@map("planner_tasks")
+  @@schema("public")
+}
+
+model PlannerNote {
+  ownerId  String @map("owner_id")
+  day      String
+  wentWell String @default("") @map("went_well")
+  improve  String @default("")
+
+  @@id([ownerId, day])
+  @@map("planner_notes")
+  @@schema("public")
+}
+
+model PlannerHabit {
+  ownerId   String   @map("owner_id")
+  id        String
+  text      String
+  category  String
+  startDay  String   @map("start_day")
+  active    Boolean  @default(true)
+  createdAt DateTime @default(now()) @map("created_at")
+
+  @@id([ownerId, id])
+  @@map("planner_habits")
+  @@schema("public")
+}
+
+model PlannerHabitOccurrence {
+  ownerId String @map("owner_id")
+  habitId String @map("habit_id")
+  day     String
+
+  @@id([ownerId, habitId, day])
+  @@map("planner_habit_occurrences")
+  @@schema("public")
+}
